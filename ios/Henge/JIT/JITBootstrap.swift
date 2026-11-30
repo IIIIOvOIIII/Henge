@@ -95,9 +95,10 @@ enum JITBootstrap {
         // own trap handler, so nothing traced the process then; one tracing it now is a new attach, such as StikDebug's
         // after LiveContainer launched Henge with an attach that answers no brk (#47).
         if trapPrewarmFailed {
-            guard isTraced else { return false }
+            guard !trapPrewarmRetryUsed, isTraced else { return false }
             HengeLog.log("jit", "a debugger attached after the unanswered prewarm; trying the JIT region again")
             trapPrewarmFailed = false
+            trapPrewarmRetryUsed = true
             henge_ios_jit_prewarm_allow_retry()
         }
         // Before iOS 26 Henge can make the region itself where the device allows it (a jailbreak,
@@ -137,7 +138,6 @@ enum JITBootstrap {
                          + "before the guest download -- StikDebug does not stay attached")
         prepareCompressedHeap()
         let ok = henge_ios_jit_prewarm(jitBytes)
-        trapPrewarmFailed = !ok
         if !ok { releaseUnusedCompressedHeap() }
         if ok {
             prewarmed = true
@@ -149,9 +149,11 @@ enum JITBootstrap {
             // iOS that does not need a trap servicer. QEMU maps its own buffer
             // with MAP_JIT a moment later and runs exactly as well.
             lastFailure = nil
+            trapPrewarmFailed = false
             HengeLog.log("jit", "no trap servicer, but MAP_JIT executes here -- "
                              + "QEMU will map its own buffer")
         } else {
+            trapPrewarmFailed = true
             lastFailure = "The debugger is attached but is not answering trap "
                         + "requests, and this device will not execute a MAP_JIT "
                         + "mapping either, so no executable memory could be "
@@ -188,6 +190,8 @@ enum JITBootstrap {
 
     /// The last trap prewarm went unanswered. See prewarm().
     nonisolated(unsafe) static private var trapPrewarmFailed = false
+    /// A failed trap prewarm may be retried once after a later debugger attach. Further calls stay inert until relaunch.
+    nonisolated(unsafe) static private var trapPrewarmRetryUsed = false
 
     /// Whether a debugger that can give Henge its JIT region is there: the region is held already, or the process is
     /// marked as debugged and, where TXM needs a debugger to answer traps, one traces it now. CS_DEBUGGED alone stays set
