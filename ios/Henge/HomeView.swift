@@ -56,7 +56,7 @@ struct HomeView: View {
                     .accessibilityLabel("Add a Mac")
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
+            .hengeFileImporter(isPresented: $picking, allowedContentTypes: [.folder]) { result in
                 if case let .success(url) = result { machines.importFolder(url) }
             }
             .sheet(isPresented: $showMacApps) { MacAppsView() }

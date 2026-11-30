@@ -42,7 +42,7 @@ struct InstallView: View {
             }
             .background(Desk.page)
             .navigationTitle(installer.busy ? "Installing" : "Install macOS")
-            .fileImporter(isPresented: $pickingStorageFolder, allowedContentTypes: [.folder]) { result in
+            .hengeFileImporter(isPresented: $pickingStorageFolder, allowedContentTypes: [.folder]) { result in
                 switch result {
                 case .success(let url):
                     if !storage.setCustomDirectory(url) {
@@ -53,7 +53,7 @@ struct InstallView: View {
                     HengeLog.log("storage", "storage folder picker failed: \(error.localizedDescription)")
                 }
             }
-            .fileImporter(isPresented: $pickingIPSW,
+            .hengeFileImporter(isPresented: $pickingIPSW,
                           allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
                 switch result {
                 case .success(let url):

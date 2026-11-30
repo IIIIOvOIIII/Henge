@@ -185,7 +185,7 @@ struct MacAppsView: View {
                     Button { picking = true } label: { Image(systemName: "plus") }.accessibilityLabel("Bring in a Mac app")
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .data]) { result in
+            .hengeFileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .data]) { result in
                 if case let .success(url) = result { store.bring(in: url) }
             }
             .onAppear { store.reload() }

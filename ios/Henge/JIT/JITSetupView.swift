@@ -36,7 +36,7 @@ struct JITSetupFlow: View {
                 }
         }
         .tint(Theme.accent)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
+        .hengeFileImporter(isPresented: $importing, allowedContentTypes: [.propertyList, .data]) { result in
             switch result {
             case .success(let url): jit.importPairingFile(url)
             case .failure(let failure):
