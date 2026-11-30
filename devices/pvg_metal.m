@@ -45,6 +45,7 @@ static int cursor_scale(void) {
 
 #include "pvg_lite.h"
 #include "metallib.h"
+#include "pvg_surface_copyback.h"
 
 #if !TARGET_OS_IPHONE
 #import <CoreGraphics/CoreGraphics.h>
@@ -90,6 +91,9 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     uint64_t row;
     uint32_t first;
     uint32_t surface_w, surface_h, fourcc; /* its own, whatever views the guest makes of it */
+    BOOL packed_copyback; /* single-plane RGBA/BGRA is in an aligned IOSurface proxy */
+    id<MTLTexture> packed_texture; /* the full-size proxy view, also used when a guest view writes */
+    id<MTLCommandBuffer> copyback_cb; /* GPU copyback that must finish before the next CPU upload */
     id<MTLTexture> scanout; /* the same pixels, as the display reads them */
     /* A multi-plane surface whose view cannot sit on its pages: a real IOSurface, kept up to date from them (newIOSurface). */
     IOSurfaceRef iosurface;
@@ -254,6 +258,53 @@ static BOOL linear_texture_fits(id<MTLDevice> device, MTLTextureDescriptor *t, u
                                 (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat, row, offset, (unsigned long)length);
     }
     return ok;
+}
+
+/* A single-plane RGBA/BGRA surface can have a guest stride or first-byte
+   offset that Metal refuses for a linear texture. Keep the guest layout in
+   its mapped buffer, but give Metal an aligned IOSurface proxy. The proxy is
+   uploaded from guest memory before use and copied back after GPU writes. */
+static IOSurfaceRef make_packed_iosurface(HvObject *surface, id<MTLDevice> device) {
+    if (!surface || !surface->object || !device ||
+        (surface->fourcc != 'RGBA' && surface->fourcc != 'BGRA')) return NULL;
+    uint64_t width = surface->surface_w, height = surface->surface_h;
+    if (!width || !height || !surface->alloc || surface->row < width * 4 ||
+        height > surface->alloc / surface->row) return NULL;
+    NSUInteger format = surface->fourcc == 'RGBA' ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+    NSUInteger alignment = [device minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format];
+    if (!alignment || (surface->row % alignment == 0 && surface->first % alignment == 0)) return NULL;
+    HvPvgSurfaceCopyback plan;
+    if (!hv_pvg_surface_copyback_plan(surface->first, surface->alloc, surface->length,
+                                      0, surface->row, width, height, 4, &plan)) return NULL;
+    size_t host_row = (size_t)((plan.active_row + alignment - 1) / alignment * alignment);
+    host_row = IOSurfaceAlignProperty(kIOSurfacePlaneBytesPerRow, host_row);
+    NSDictionary *plane = @{
+        (__bridge id)kIOSurfacePlaneWidth: @(width),
+        (__bridge id)kIOSurfacePlaneHeight: @(height),
+        (__bridge id)kIOSurfacePlaneBytesPerElement: @4,
+        (__bridge id)kIOSurfacePlaneBytesPerRow: @(host_row),
+        (__bridge id)kIOSurfacePlaneOffset: @0,
+        (__bridge id)kIOSurfacePlaneSize: @(host_row * height)
+    };
+    NSDictionary *properties = @{
+        (__bridge id)kIOSurfaceWidth: @(width),
+        (__bridge id)kIOSurfaceHeight: @(height),
+        (__bridge id)kIOSurfacePixelFormat: @(surface->fourcc),
+        (__bridge id)kIOSurfacePlaneInfo: @[plane]
+    };
+    IOSurfaceRef made = IOSurfaceCreate((__bridge CFDictionaryRef)properties);
+    if (!made || IOSurfaceGetPlaneCount(made) != 1 ||
+        IOSurfaceGetWidthOfPlane(made, 0) != width || IOSurfaceGetHeightOfPlane(made, 0) != height ||
+        IOSurfaceGetBytesPerElementOfPlane(made, 0) != 4 || IOSurfaceGetBytesPerRowOfPlane(made, 0) < plan.active_row) {
+        if (made) CFRelease(made);
+        return NULL;
+    }
+    surface->plane_count = 1;
+    surface->plane_from[0] = 0;
+    surface->plane_row[0] = surface->row;
+    surface->plane_h[0] = height;
+    surface->packed_copyback = YES;
+    return made;
 }
 
 static double now_seconds(void) {
@@ -910,6 +961,10 @@ static uint64_t plane_bytes(HvObject *s, uint32_t i) {
 /* Guest pixels into its IOSurface, when they changed. */
 static void sync_iosurface(HvObject *s) {
     if (!s->iosurface) return;
+    if (s->copyback_cb) {
+        [s->copyback_cb waitUntilCompleted];
+        s->copyback_cb = nil;
+    }
     const uint8_t *from = s->mapped + s->first;
     BOOL by_plane = s->plane_count && IOSurfaceGetPlaneCount(s->iosurface) >= s->plane_count;
     uint64_t hashes[4] = {0};
@@ -918,7 +973,10 @@ static void sync_iosurface(HvObject *s) {
     if (by_plane) {
         for (uint32_t i = 0; i < s->plane_count && i < 4; i++) {
             hashes[i] = hash_bytes(from + s->plane_from[i], plane_bytes(s, i));
-            if (hashes[i] != have[i]) changed |= 1u << i;
+            /* An unaligned single-plane proxy is used for small image surfaces
+               where a sampled hash can miss a one-pixel CPU edit. Upload its
+               rows every time after the pending GPU copyback has drained. */
+            if (s->packed_copyback || hashes[i] != have[i]) changed |= 1u << i;
         }
         if (!changed) return;
     } else {
@@ -978,6 +1036,24 @@ static void sync_iosurface(HvObject *s) {
         FILE *f = fopen(path, "wb");
         if (f) fwrite(from, 1, s->alloc, f), fclose(f);
     }
+}
+
+static BOOL encode_packed_surface_copyback(HvObject *o, id<MTLBlitCommandEncoder> blit,
+                                            id<MTLCommandBuffer> cb) {
+    HvObject *s = o ? o->surface : nil;
+    if (!o || !s || !s->packed_copyback || !s->iosurface ||
+        !s->packed_texture ||
+        ![s->object conformsToProtocol:@protocol(MTLBuffer)]) return NO;
+    if (s->copyback_cb == cb) return YES;
+    HvPvgSurfaceCopyback plan;
+    if (!hv_pvg_surface_copyback_plan(s->first, s->alloc, s->length, 0,
+                                      s->row, s->surface_w, s->surface_h, 4, &plan)) return NO;
+    if (!hv_pvg_encode_surface_copyback(blit, s->packed_texture,
+                                        (id<MTLBuffer>)s->object, nil, &plan)) return NO;
+    s->copyback_cb = cb;
+    /* The next CPU upload waits for this command buffer before hashing. */
+    s->plane_hash[0] = 0;
+    return YES;
 }
 
 /* A multi-plane surface's host IOSurface, shared by every mapping of the same guest memory (another process):
@@ -1118,9 +1194,17 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     surface->object = [device newBufferWithBytesNoCopy:surface->mapped length:surface->length options:MTLResourceStorageModeShared
                                            deallocator:^(void *at, NSUInteger size) { vm_deallocate(mach_task_self(), (vm_address_t)at, size); }];
     surface->mapping_in_buffer = surface->object != nil;
+    surface->alloc = alloc;
     surfaces[key] = surface;
-    if (planes >= 2) {
-        surface->alloc = alloc;
+    if (planes == 1) {
+        IOSurfaceRef packed = make_packed_iosurface(surface, device);
+        if (packed) {
+            surface->iosurface = packed;
+            sync_iosurface(surface);
+            fprintf(stderr, "hengevm: pvg-metal: surface %llu: guest row %llu uses aligned IOSurface row %zu for %ux%u\n",
+                    mapping, (unsigned long long)row, IOSurfaceGetBytesPerRowOfPlane(packed, 0), surface->surface_w, surface->surface_h);
+        }
+    } else if (planes >= 2) {
         surface->planar_compact = compact;
         surface->planar_desc = [NSData dataWithBytes:desc length:compact ? 0x200 : 0x400]; /* the whole slot */
         surface->planar_want = [NSString stringWithFormat:@"%x/%08x/%llux%llu/%llu", pages[0] & ~3u, surface->fourcc,
@@ -1239,6 +1323,8 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     }
     else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
         o->object = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
+    if (surface->packed_copyback && !plane && o->object)
+        surface->packed_texture = o->object;
     if (!o->object) {
         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModePrivate;
@@ -2335,6 +2421,17 @@ typedef struct {
         if (!more && e) { [e endEncoding]; e = nil; }
     }
     if (e) [e endEncoding];
+    id<MTLBlitCommandEncoder> copyback = nil;
+    for (uint32_t i = 0; i < nres; i++) {
+        if (!(res[i * 2 + 1] & 2)) continue; /* the GPU did not write this resource */
+        HvObject *o = [self object:res[i * 2] task:task];
+        if (!o || !o->surface || !o->surface->packed_copyback) continue;
+        if (!copyback) copyback = [cb blitCommandEncoder];
+        if (!encode_packed_surface_copyback(o, copyback, cb)) {
+            [self complain:[NSString stringWithFormat:@"packed surface %u: GPU copyback could not be encoded", res[i * 2]]];
+        }
+    }
+    [copyback endEncoding];
     if (sync_after) { /* the guest wants these back as soon as this is done */
         id<MTLBlitCommandEncoder> back = nil;
         for (uint32_t i = 0; i < nres; i++) {
@@ -2605,7 +2702,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                                                                                      width:surface->surface_w height:surface->surface_h mipmapped:NO];
         t.storageMode = MTLStorageModeShared;
         t.usage = MTLTextureUsageShaderRead;
-        if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
+        if (surface->iosurface)
+            surface->scanout = [device newTextureWithDescriptor:t iosurface:surface->iosurface plane:0];
+        else if (linear_texture_fits(device, t, surface->first, surface->row, ((id<MTLBuffer>)surface->object).length))
             surface->scanout = [(id<MTLBuffer>)surface->object newTextureWithDescriptor:t offset:surface->first bytesPerRow:surface->row];
         if (!surface->scanout) { [self complain:[NSString stringWithFormat:@"no scanout for surface %llu, row %llu", mapping, surface->row]]; return; }
     }

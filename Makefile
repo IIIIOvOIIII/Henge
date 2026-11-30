@@ -104,6 +104,19 @@ test-vm-lifecycle: $(B)/test_vm_lifecycle
 $(B)/test_pvg_lifecycle: tests/test_pvg_lifecycle.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
 
+# A real Metal copyback over a single-plane RGBA surface whose guest row is
+# deliberately not aligned for a linear texture. The IOSurface proxy and the
+# guest buffer use different strides, so this exercises the production
+# texture-to-guest copy path instead of only checking arithmetic.
+$(B)/test_pvg_surface_copyback_plan: tests/test_pvg_surface_copyback.c devices/pvg_surface_copyback.h | $(B)
+	$(CC) $(CFLAGS) $< -o $@
+$(B)/test_pvg_surface_copyback: tests/test_pvg_surface_copyback.m devices/pvg_surface_copyback.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc $< -framework Foundation -framework Metal -framework IOSurface -o $@
+test-pvg-surface-copyback: $(B)/test_pvg_surface_copyback_plan $(B)/test_pvg_surface_copyback
+	$(B)/test_pvg_surface_copyback_plan
+	$(B)/test_pvg_surface_copyback
+.PHONY: test-pvg-surface-copyback
+
 $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 	$(CC) $(CFLAGS) tools/hvsparse_main.c host/hvsparse.c -o $@
 
