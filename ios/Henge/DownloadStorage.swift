@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 import SwiftUI
 
 /// Keeps security-scoped access alive for the lifetime of the process.
