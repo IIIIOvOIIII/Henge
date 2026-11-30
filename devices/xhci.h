@@ -2,6 +2,7 @@
 #define HENGEVM_XHCI_H
 
 #include <pthread.h>
+#include <stdatomic.h>
 
 #include "pcie.h"
 
@@ -42,6 +43,7 @@ typedef struct HvXhci {
     HvMachine *m;
     /* operational */
     uint32_t usbcmd, usbsts, dnctrl, config;
+    _Atomic int ms_ready; /* guest thread publishes endpoint readiness to host input */
     uint64_t dcbaap;
     HvXhciRing cmd;
     int cmd_running;

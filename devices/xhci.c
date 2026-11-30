@@ -7,6 +7,20 @@
 
 #include "machine.h"
 
+static int mouse_endpoint_ready(const HvXhci *x) {
+    if (!x || x->ms_unplugged) return 0;
+    for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
+        if (x->slots[slot].dev != 2) continue;
+        for (int d = 2; d < HV_XHCI_EPS; d++)
+            if (x->slots[slot].ep_running[d]) return 1;
+    }
+    return 0;
+}
+
+static void publish_mouse_ready(HvXhci *x) {
+    atomic_store_explicit(&x->ms_ready, mouse_endpoint_ready(x), memory_order_release);
+}
+
 /* Register layout in BAR 0. */
 #define CAPLENGTH 0x40
 #define OP 0x40          /* operational registers */
@@ -797,6 +811,7 @@ static void port_write(HvXhci *x, int p, uint32_t v) {
 /* ---- registers ---- */
 
 static void reset(HvXhci *x) {
+    atomic_store_explicit(&x->ms_ready, 0, memory_order_release);
     x->usbcmd = 0;
     x->usbsts = 1; /* halted */
     x->dnctrl = x->config = 0;
@@ -990,6 +1005,7 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned s
             else run_ep_in(x, slot);
         }
     }
+    publish_mouse_ready(x);
 }
 
 /* ---- the keyboard's reports ---- */
@@ -1242,24 +1258,20 @@ void hv_xhci_mouse_buttons(HvXhci *x, unsigned buttons) {
 }
 
 int hv_xhci_mouse_ready(const HvXhci *x) {
-    if (!x || x->ms_unplugged) return 0;
-    for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++) {
-        if (x->slots[slot].dev != 2) continue;
-        for (int d = 2; d < HV_XHCI_EPS; d++)
-            if (x->slots[slot].ep_running[d]) return 1;
-    }
-    return 0;
+    return x ? atomic_load_explicit(&x->ms_ready, memory_order_acquire) : 0;
 }
 
 void hv_xhci_poll(HvXhci *x) {
     if (!x) return;
     for (int slot = 1; slot <= HV_XHCI_SLOTS; slot++)
         if (x->slots[slot].dev >= 0) run_ep_in(x, slot);
+    publish_mouse_ready(x);
 }
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus) {
     HvXhci *x = calloc(1, sizeof *x);
     x->m = m;
+    atomic_init(&x->ms_ready, 0);
     pthread_mutex_init(&x->mu, NULL);
     /* QEMU's xHCI IDs. Class 0x0c0330 with revision 0: macOS's IOPCIClassMatch compares all 32 bits. */
     hv_pci_init(&x->pci, 0x1b36, 0x000d, 0x0c033000, 0x1af4, 0x1100);

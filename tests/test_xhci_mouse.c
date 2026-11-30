@@ -96,7 +96,11 @@ static void test_mouse_ready_and_ports(HvXhci *xhci) {
 
     xhci->slots[1].dev = 2;
     xhci->slots[1].ep_running[2] = 1;
+    hv_xhci_poll(xhci);
     check("mouse becomes ready after an interrupt endpoint is running", hv_xhci_mouse_ready(xhci) != 0);
+    xhci->slots[1].ep_running[2] = 0;
+    hv_xhci_poll(xhci);
+    check("mouse stops being ready when its endpoint stops", hv_xhci_mouse_ready(xhci) == 0);
 }
 
 int main(void) {
