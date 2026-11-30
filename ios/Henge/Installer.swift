@@ -329,7 +329,13 @@ final class Installer: NSObject, ObservableObject {
         let restoreCap = physicalMB <= 4096 ? 2048 : physicalMB <= 8192 ? 3072 : 4096
         restoring.ramMB = min(max(mac.ramMB, 2048), restoreCap)
         let ram = GuestMemory.prepare(restoring)
-        guard ram >= 2048 else { throw message("Installing needs a few more GB of free storage for the Mac's memory.") }
+        guard ram >= 2048 else {
+            let reach = henge_largest_mapping_mb()
+            if reach < 2560 {
+                throw message("The installer could not reserve a contiguous 2 GB memory region. Quit and reopen Henge, then try again.")
+            }
+            throw message("The installer needs at least 2 GB of backing storage for its temporary Mac. Free space on the selected volume and try again.")
+        }
         setenv("HV_WRITE_CACHE", "0", 1) // the ~15 GB the restore writes goes straight to storage (host/disk.c); this process runs no other Mac
         let work = mac.directory.appendingPathComponent("restore", isDirectory: true)
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
