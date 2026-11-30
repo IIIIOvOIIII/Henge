@@ -102,6 +102,9 @@ final class Machines: ObservableObject {
     @Published var lastExport: URL?
 
     private init() {
+        // Restore the security-scoped storage bookmark before loading Macs so
+        // external machine paths resolve during Codable filtering and recovery.
+        _ = DownloadStorage.shared
         load()
         removeLeftovers()
     }
@@ -151,6 +154,38 @@ final class Machines: ObservableObject {
             HengeLog.log("machines", "removing the unfinished machine \(id)")
             try? fm.removeItem(at: item)
         }
+        recoverExternalMachines()
+    }
+
+    /// A completed external install can be left unlisted if Henge is killed
+    /// after writing its installed marker but before `machines.json` is saved.
+    /// Keep unplugged drives untouched and recover these folders when the same
+    /// bookmark becomes reachable again.
+    private func recoverExternalMachines() {
+        guard DownloadStorage.usingExternalStorage,
+              let bookmark = DownloadStorage.currentRootBookmark,
+              let root = DownloadStorage.resolveBookmark(bookmark) else { return }
+        let parent = root.appendingPathComponent("Henge Macs", isDirectory: true)
+        guard let items = try? FileManager.default.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) else { return }
+        let known = Set(all.map(\.id))
+        for item in items {
+            guard let id = UUID(uuidString: item.lastPathComponent), !known.contains(id) else { continue }
+            let marker = item.appendingPathComponent(Self.installedMarker)
+            let disk = item.appendingPathComponent("disk.img")
+            guard FileManager.default.fileExists(atPath: marker.path),
+                  let data = try? Data(contentsOf: item.appendingPathComponent("machine.json")),
+                  let info = try? JSONDecoder().decode(MachineFile.self, from: data),
+                  FileManager.default.fileExists(atPath: disk.path) else { continue }
+            var mac = VirtualMac(id: id, name: info.name ?? "Mac", ecid: info.ecid, seed: info.seed ?? 0,
+                                 ramMB: info.ramMB ?? Device.suggestedRAMGB * 1024, diskBytes: 0,
+                                 storageBookmark: bookmark, storagePath: root.path)
+            mac.diskBytes = (try? FileManager.default.attributesOfItem(atPath: disk.path)[.size] as? Int64) ?? 0
+            let os = (try? String(contentsOf: marker, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            mac.osName = os.isEmpty ? nil : os
+            all.append(mac)
+            HengeLog.log("machines", "external Mac \(mac.name) was finished but not listed: listed again")
+        }
+        save()
     }
 
     nonisolated static var root: URL {
