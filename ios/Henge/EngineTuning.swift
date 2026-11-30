@@ -15,6 +15,8 @@ enum EngineTuning {
         "HV_HZ": "60",         // the refresh rate macOS is told its display has
         "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
         "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
+        // Keep the balloon device present without asking the guest for memory until iOS reports pressure.
+        "HV_BALLOON": "0",
         "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
     ]
 

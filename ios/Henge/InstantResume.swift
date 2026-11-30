@@ -52,6 +52,20 @@ enum InstantResume {
         }
     }
 
+    /// When optional background keep-alive is enabled, leave a running Mac
+    /// paused while Henge is away. The paused VM uses no guest CPU or GPU work,
+    /// and cameBack continues it when the session returns.
+    static func rest() {
+        guard KeepAlive.enabled, !enabled, henge_vm_state() == 1 else { return }
+        queue.async {
+            var buffer = [CChar](repeating: 0, count: 256)
+            let rc = henge_vm_pause(&buffer, buffer.count)
+            HengeLog.log("keepalive", rc == 0
+                        ? "the Mac waits, paused, while Henge is in the background"
+                        : "the Mac was not paused: \(String(cString: buffer))")
+        }
+    }
+
     /// Henge is in the background: write the paused Mac out, in case iOS closes Henge. It stays paused.
     static func suspend(_ mac: VirtualMac, ramMB: UInt64, cpus: Int) {
         guard enabled, henge_vm_state() == 1 || henge_vm_state() == 4 else { return }

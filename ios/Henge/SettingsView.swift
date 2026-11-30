@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage(JITBootstrap.codeCacheKey) private var codeCacheMB = JITBootstrap.defaultCodeCacheMB
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
+    @AppStorage(KeepAlive.key) private var keepAlive = false
     @AppStorage(MacAppsFeature.key) private var macApps = false
 
     /// The second footer paragraph: how you click, given the selected input mode.
@@ -103,6 +104,12 @@ struct SettingsView: View {
                     }
                     .listRowBackground(Desk.card)
                 }
+                Section("In the Background") {
+                    Toggle("Keep Henge awake", isOn: $keepAlive)
+                    Text("When enabled, Henge stays eligible for background execution while a Mac is open or macOS is installing. A running Mac is paused when Henge leaves the foreground. Henge plays silence to keep the app awake and mixes with other audio. This is off by default.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
                 Section("Performance") {
                     Picker("Mac refresh rate", selection: $refreshRate) {
                         Text("30 Hz").tag(30)
