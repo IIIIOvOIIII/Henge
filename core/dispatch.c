@@ -582,6 +582,8 @@ static void print_profile(HvMachine *m) {
 
 static void print_stats(HvCpu *cpu, int force) {
     static uint64_t last_t, start_t;
+    static HvMachine *last_machine;
+    static double last_busy;
     /* This uses floating point, and the host FP registers hold the guest's state. */
     hv_fp_leave(cpu);
     uint64_t zero = 0;
@@ -589,13 +591,32 @@ static void print_stats(HvCpu *cpu, int force) {
     static HvStats last;
     HvMachine *m = cpu->m;
     uint64_t now = mach_absolute_time();
+    HvStats *s = &m->stats;
+    /* The board is reused for a later start. A process-wide baseline from the
+       previous machine would underflow every RATE() expression and produce the
+       enormous first stats line reported after autopilot stop -> start. */
+    int baseline_reset = last_machine != m || !start_t
+        || s->blocks < last.blocks
+        || s->translations < last.translations
+        || s->block_flushes < last.block_flushes
+        || s->flush_full < last.flush_full;
+    if (baseline_reset) {
+        last_machine = m;
+        last = *s;
+        last_busy = 0;
+        start_t = last_t = now;
+        /* A forced sample at the reset boundary has no interval to rate. */
+        if (force) {
+            hv_fp_enter(cpu);
+            return;
+        }
+    }
     if (!start_t) start_t = last_t = now;
     if (!force && now - last_t < (uint64_t)m->stats_interval * 24000000ull) {
         hv_fp_enter(cpu);
         return;
     }
     double dt = (double)(now - last_t) / 24e6;
-    HvStats *s = &m->stats;
 #define RATE(f) ((double)(s->f - last.f) / dt)
     fprintf(stderr,
             "stats %5.0fs: blocks %.2fM/s, translated %.0f/s (again: va %.0f%% va+pa %.0f%%; %.0f%% of time, %.1f insns, %.1fx), slow mem %.0fK/s, mrs %.0fK/s msr %.0fK/s sys %.0fK/s, "
@@ -610,7 +631,6 @@ static void print_stats(HvCpu *cpu, int force) {
         double tot = 0;
         for (int k = 0; k < 6; k++) tot += RATE(why[k]);
         /* How much of the interval the CPU thread actually ran: below 100% means the host took it away. */
-        static double last_busy;
         thread_basic_info_data_t ti;
         mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
         mach_port_t self = mach_thread_self();
