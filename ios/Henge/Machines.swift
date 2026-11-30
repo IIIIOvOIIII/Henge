@@ -10,6 +10,10 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var seed: UInt64
     var ramMB: Int
     var diskBytes: Int64
+    /// Security-scoped storage for a VM installed on a removable drive.
+    /// storagePath keeps a diagnostic path when the drive is unplugged.
+    var storageBookmark: Data? = nil
+    var storagePath: String? = nil
     var added = Date()
     var osName: String?
     var lastUsed: Date?
@@ -28,7 +32,18 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     var screen: (width: Int, height: Int) { isRetina ? Device.retinaScreen : (screenWidth ?? 1920, screenHeight ?? 1080) }
     var aspect: CGFloat { CGFloat(screen.width) / CGFloat(screen.height) }
 
-    var directory: URL { Machines.directory(for: id) }
+    var directory: URL {
+        guard storageBookmark != nil else { return Machines.directory(for: id) }
+        let root = storageBookmark.flatMap(DownloadStorage.resolveBookmark)
+            ?? storagePath.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        guard let root else { return Machines.directory(for: id) }
+        return root.appendingPathComponent("Henge Macs", isDirectory: true)
+            .appendingPathComponent(id.uuidString, isDirectory: true)
+    }
+    var usesExternalStorage: Bool { storageBookmark != nil }
+    var storageReachable: Bool {
+        !usesExternalStorage || FileManager.default.fileExists(atPath: directory.path)
+    }
     var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
     var disk: URL { directory.appendingPathComponent("disk.img") }
     var aux: URL { directory.appendingPathComponent("auxiliary.bin") }
@@ -175,13 +190,15 @@ final class Machines: ObservableObject {
             let missing = Self.required.filter { !FileManager.default.fileExists(atPath: folder.appendingPathComponent($0).path) }
             guard missing.isEmpty, Self.hasDisk(folder) else { throw message("The folder is missing \((missing + (Self.hasDisk(folder) ? [] : ["disk.img"])).joined(separator: ", ")).") }
             var mac = VirtualMac(name: info.name ?? folder.lastPathComponent, ecid: info.ecid, seed: info.seed ?? 0,
-                                 ramMB: info.ramMB ?? 2048, diskBytes: 0)
+                                 ramMB: info.ramMB ?? 2048, diskBytes: 0,
+                                 storageBookmark: DownloadStorage.currentRootBookmark,
+                                 storagePath: DownloadStorage.usingExternalStorage ? DownloadStorage.currentRoot.path : nil)
             importing = mac.name
             unpacked = 0
             let dest = mac.directory
             let fm = FileManager.default
             try fm.createDirectory(at: dest, withIntermediateDirectories: true)
-            excludeFromBackup()
+            if mac.storageBookmark == nil { excludeFromBackup() }
             for name in ["AVPBooter.vmapple2.bin", "auxiliary.bin", "machine.json", "disk.img"] {
                 let from = folder.appendingPathComponent(name)
                 guard fm.fileExists(atPath: from.path) else { continue }
@@ -287,7 +304,8 @@ final class Machines: ObservableObject {
     }
 
     func delete(_ id: UUID) {
-        try? FileManager.default.removeItem(at: Self.directory(for: id))
+        let path = all.first(where: { $0.id == id })?.directory ?? Self.directory(for: id)
+        try? FileManager.default.removeItem(at: path)
         all.removeAll { $0.id == id }
         save()
     }
@@ -314,7 +332,9 @@ final class Machines: ObservableObject {
             HengeLog.log("machines", "machines.json (\(data.count) bytes) could not be read")
             return
         }
-        all = list.filter { FileManager.default.fileExists(atPath: $0.disk.path) }
+        // Keep external Macs listed while their drive is unplugged. The
+        // bookmark/path will resolve again when the drive is reconnected.
+        all = list.filter { $0.usesExternalStorage || FileManager.default.fileExists(atPath: $0.disk.path) }
     }
 
     private func save() {

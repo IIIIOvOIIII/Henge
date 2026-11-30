@@ -246,6 +246,10 @@ struct JITSetupFlow: View {
             Label("The pairing file stays in Henge's Documents folder and is only sent to Henge's own helper.",
                   systemImage: "lock.fill")
                 .font(.system(size: 13)).foregroundStyle(Theme.textDim)
+            Label("If the Files picker does not open on iOS 27, place pairingFile.plist in Files › On My iPhone › Henge › StikJIT, then refresh below.",
+                  systemImage: "info.circle")
+                .font(.system(size: 13)).foregroundStyle(Theme.textDim)
+                .fixedSize(horizontal: false, vertical: true)
             if let error = jit.error { outcome(error, ok: false) }
         } actions: {
             if jit.pairingSource == .imported {
@@ -255,6 +259,11 @@ struct JITSetupFlow: View {
             } else {
                 Button { importing = true } label: { Label("Choose pairing file", systemImage: "folder") }
                     .buttonStyle(PrimaryButtonStyle())
+                Button("Refresh pairing file") {
+                    jit.refreshPairingStatus()
+                    if jit.hasPairing { path.append(.connect) }
+                }
+                .font(.system(size: 14, weight: .medium))
             }
         }
     }

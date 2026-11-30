@@ -1,9 +1,11 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// Download macOS (or use a copy already on this device) and install it on a new Mac.
 struct InstallView: View {
     @ObservedObject private var installer = Installer.shared
     @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var storage = DownloadStorage.shared
     @State private var jitReady = JITBootstrap.ready
     @StateObject private var display = DisplayRouter()
     @State private var release = MacOSRelease.all.first(where: Installer.haveImage) ?? MacOSRelease.recommended
@@ -15,6 +17,9 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
+    @State private var pickingStorageFolder = false
+    @State private var pickingIPSW = false
+    @State private var storageError: String?
     @AppStorage("henge.cpus") private var cpus = 4
 
     var body: some View {
@@ -37,6 +42,34 @@ struct InstallView: View {
             }
             .background(Desk.page)
             .navigationTitle(installer.busy ? "Installing" : "Install macOS")
+            .fileImporter(isPresented: $pickingStorageFolder, allowedContentTypes: [.folder]) { result in
+                switch result {
+                case .success(let url):
+                    if !storage.setCustomDirectory(url) {
+                        storageError = "Henge could not access that folder. Choose a folder from Files and keep the drive connected."
+                    }
+                    refresh += 1
+                case .failure(let error):
+                    HengeLog.log("storage", "storage folder picker failed: \(error.localizedDescription)")
+                }
+            }
+            .fileImporter(isPresented: $pickingIPSW,
+                          allowedContentTypes: [UTType(filenameExtension: "ipsw") ?? .data]) { result in
+                switch result {
+                case .success(let url):
+                    if let problem = Installer.ipswProblem(url) {
+                        storageError = problem
+                    } else if storage.setCustomIPSW(url), let selected = Installer.matchingRelease(for: url) {
+                        release = selected
+                        storageError = nil
+                        refresh += 1
+                    } else {
+                        storageError = "Henge could not access that IPSW. Keep its drive connected and try again."
+                    }
+                case .failure(let error):
+                    HengeLog.log("storage", "IPSW picker failed: \(error.localizedDescription)")
+                }
+            }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
@@ -86,6 +119,83 @@ struct InstallView: View {
             }
         }
 
+        DeskHeading("Storage")
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Image(systemName: storage.isExternal ? "externaldrive.fill" : "internaldrive")
+                    .font(.system(size: 20))
+                    .foregroundStyle(storage.isExternal ? Desk.accentLight : Desk.dim)
+                    .frame(width: 28)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(storage.locationDisplayName)
+                        .font(.system(size: 16, weight: .medium))
+                    if storage.isExternal && !storage.isReachable {
+                        Text("Disconnected. Reconnect the drive or choose internal storage.")
+                            .font(.system(size: 13)).foregroundStyle(Desk.bad)
+                    } else if let free = storage.availableSpace {
+                        Text("\(ByteText.string(UInt64(free))) free")
+                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
+                    }
+                }
+                Spacer()
+                Menu {
+                    Button { pickingStorageFolder = true } label: {
+                        Label("Use External Folder…", systemImage: "folder.badge.plus")
+                    }
+                    Button { pickingIPSW = true } label: {
+                        Label("Use Local IPSW…", systemImage: "doc.badge.plus")
+                    }
+                    if storage.isExternal {
+                        Button("Use Internal Storage", role: .destructive) {
+                            storage.resetToDefault()
+                            refresh += 1
+                        }
+                    }
+                } label: {
+                    Text("Change")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Desk.accentLight)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Desk.raised)
+                        .clipShape(Capsule())
+                }
+            }
+            .padding(.horizontal, 17)
+            .padding(.vertical, 12)
+
+            if let file = storage.customIPSWURL {
+                Rectangle().fill(Desk.hairline).frame(height: 0.5)
+                HStack(spacing: 10) {
+                    Image(systemName: "doc.zipper").foregroundStyle(storage.customIPSWReachable ? Desk.good : Desk.bad)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(file.lastPathComponent).font(.system(size: 14, weight: .medium)).lineLimit(1)
+                        Text(storage.customIPSWReachable ? "Selected local restore image" : "IPSW drive disconnected")
+                            .font(.system(size: 12)).foregroundStyle(storage.customIPSWReachable ? Desk.good : Desk.bad)
+                    }
+                    Spacer()
+                    Button {
+                        storage.clearCustomIPSW()
+                        refresh += 1
+                    } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(Desk.dim)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Remove selected IPSW")
+                }
+                .padding(.horizontal, 17)
+                .padding(.vertical, 10)
+            }
+        }
+        .deskCard()
+        if let storageError {
+            Text(storageError)
+                .font(.system(size: 13))
+                .foregroundStyle(Desk.bad)
+                .multilineTextAlignment(.center)
+                .padding(.top, 8)
+        }
+
         DeskHeading("New Mac")
         VStack(spacing: 0) {
             TextField("Name", text: $name)
@@ -118,14 +228,15 @@ struct InstallView: View {
         }
         .deskCard()
 
+        let installReady = jitReady && !Device.chipTooOld && (!storage.isExternal || storage.isReachable) &&
+            (storage.customIPSWURL == nil || storage.customIPSWReachable)
         Button(Installer.haveImage(release) ? "Install" : "Download and Install") {
             installer.start(release, name: name.isEmpty ? "Mac" : name, ramMB: ramGB * 1024, cpus: cpus, keepImage: !deleteAfter)
         }
-        .buttonStyle(DeskButtonStyle(enabled: jitReady && !Device.chipTooOld))
-        .disabled(!jitReady || Device.chipTooOld)
+        .buttonStyle(DeskButtonStyle(enabled: installReady))
+        .disabled(!installReady)
         .padding(.top, 20)
-        Text(Device.chipTooOld ? Device.chipTooOldText : jitReady ? "Keep Henge open and the \(Device.name) plugged in. Needs about \(ByteText.string(UInt64(Installer.spaceNeeded(release)))) free."
-                                : JITBootstrap.lastFailure ?? "Turn on JIT first. \(jit.automaticDescription)")
+        Text(Device.chipTooOld ? Device.chipTooOldText : !jitReady ? (JITBootstrap.lastFailure ?? "Turn on JIT first. \(jit.automaticDescription)") : storage.isExternal && !storage.isReachable ? "External storage is disconnected. Reconnect it to continue." : "Keep Henge open and the \(Device.name) plugged in. Needs about \(ByteText.string(UInt64(Installer.internalSpaceNeeded(release)))) on this device.")
             .font(.system(size: 13))
             .foregroundStyle(Desk.dim)
             .multilineTextAlignment(.center)

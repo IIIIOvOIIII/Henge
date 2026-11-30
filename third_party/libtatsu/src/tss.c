@@ -1708,22 +1708,32 @@ static size_t tss_write_callback(char* data, size_t size, size_t nmemb, tss_resp
 
 plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 {
+	if (server_url_string) {
+		const char *allowed_prefix = "https://gs.apple.com";
+		size_t prefix_len = strlen(allowed_prefix);
+		if (strncmp(server_url_string, allowed_prefix, prefix_len) != 0) {
+			fprintf(stderr, "tss: refusing non-Apple HTTPS endpoint\n");
+			return NULL;
+		}
+		char boundary = server_url_string[prefix_len];
+		if (boundary != '\0' && boundary != '/' && boundary != '.' && boundary != '?') {
+			fprintf(stderr, "tss: refusing non-Apple HTTPS endpoint\n");
+			return NULL;
+		}
+	}
 	debug_plist(tss_request);
 
 	char* request = NULL;
 	int status_code = -1;
 	int retry = 0;
-	int max_retries = 15;
+	int max_retries = 3;
 	unsigned int size = 0;
 	char curl_error_message[CURL_ERROR_SIZE];
 
-	const char* urls[6] = {
+	const char* urls[3] = {
 		"https://gs.apple.com/TSS/controller?action=2",
 		"https://gs.apple.com.akadns.net/TSS/controller?action=2",
-		"https://gs.apple.com.v.aaplimg.com/TSS/controller?action=2",
-		"http://gs.apple.com/TSS/controller?action=2",
-		"http://gs.apple.com.akadns.net/TSS/controller?action=2",
-		"http://gs.apple.com.v.aaplimg.com/TSS/controller?action=2"
+		"https://gs.apple.com.v.aaplimg.com/TSS/controller?action=2"
 	};
 
 	plist_to_xml(tss_request, &request, &size);
@@ -1733,6 +1743,7 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 
 	while (retry++ < max_retries) {
 		response = NULL;
+		memset(curl_error_message, '\0', CURL_ERROR_SIZE);
 		CURL* handle = curl_easy_init();
 		if (handle == NULL) {
 			break;
@@ -1752,8 +1763,11 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 		response->content = malloc(1);
 		response->content[0] = '\0';
 
-		/* disable SSL verification to allow download from untrusted https locations */
-		curl_easy_setopt(handle, CURLOPT_SSL_VERIFYPEER, 0);
+		/* TSS is an Apple signing endpoint. Keep certificate verification on and
+		 * bound each attempt so a missing route produces a useful diagnostic. */
+		curl_easy_setopt(handle, CURLOPT_SSL_VERIFYPEER, 1L);
+		curl_easy_setopt(handle, CURLOPT_CONNECTTIMEOUT, 20L);
+		curl_easy_setopt(handle, CURLOPT_TIMEOUT, 90L);
 
 		curl_easy_setopt(handle, CURLOPT_ERRORBUFFER, curl_error_message);
 		curl_easy_setopt(handle, CURLOPT_WRITEFUNCTION, (curl_write_callback)&tss_write_callback);
@@ -1766,7 +1780,7 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 			curl_easy_setopt(handle, CURLOPT_URL, server_url_string);
 			debug("Request URL set to %s\n", server_url_string);
 		} else {
-			int url_index = (retry - 1) % 6;
+			int url_index = (retry - 1) % 3;
 			curl_easy_setopt(handle, CURLOPT_URL, urls[url_index]);
 			debug("Request URL set to %s\n", urls[url_index]);
 		}
@@ -1776,7 +1790,17 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 
 		debug("Sending TSS request attempt %d... ", retry);
 
-		curl_easy_perform(handle);
+		CURLcode curl_result = curl_easy_perform(handle);
+		long http_status = 0;
+		curl_easy_getinfo(handle, CURLINFO_RESPONSE_CODE, &http_status);
+		if (curl_result != CURLE_OK) {
+			/* Keep this summary visible even when idevicerestore was not started
+		   * with its verbose/debug flag. A TSS timeout otherwise looks exactly
+		   * like a malformed request to the user. Do not print the request XML. */
+			fprintf(stderr, "tss: attempt %d transport failure: %s (http=%ld, detail=%s)\n",
+				retry, curl_easy_strerror(curl_result), http_status,
+				curl_error_message[0] ? curl_error_message : "none");
+		}
 		curl_slist_free_all(header);
 		curl_easy_cleanup(handle);
 
@@ -1795,7 +1819,11 @@ plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 			sscanf(status+7, "%d&%*s", &status_code);
 		}
 		if (status_code == -1) {
-			error("%s\n", curl_error_message);
+			if (curl_result == CURLE_OK) {
+				fprintf(stderr, "tss: attempt %d returned no STATUS (http=%ld, body-bytes=%d)\n",
+					retry, http_status, response->length);
+			}
+			error("%s\n", curl_error_message[0] ? curl_error_message : "no transport detail");
 			// no status code in response. retry
 			free(response->content);
 			free(response);

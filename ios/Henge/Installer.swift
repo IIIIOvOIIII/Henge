@@ -73,8 +73,45 @@ final class Installer: NSObject, ObservableObject {
         }
     }
 
-    nonisolated static var imageDirectory: URL { Machines.root.appendingPathComponent("Restore images", isDirectory: true) }
-    nonisolated static func imagePath(_ r: MacOSRelease) -> URL { imageDirectory.appendingPathComponent("\(r.id).ipsw") }
+    nonisolated static var imageDirectory: URL { DownloadStorage.currentDirectory }
+
+    /// A selected IPSW is used directly. Downloads still use the stable build
+    /// filename so interrupted downloads remain resumable.
+    nonisolated static func imagePath(_ r: MacOSRelease) -> URL {
+        if let custom = DownloadStorage.currentIPSW, isMatchingIPSW(custom, release: r) {
+            return custom
+        }
+        return imageDirectory.appendingPathComponent("\(r.id).ipsw")
+    }
+
+    /// Apple restore filenames include the build or version. Reject unknown
+    /// files before the restore instead of feeding an arbitrary archive into
+    /// idevicerestore.
+    nonisolated static func matchingRelease(for file: URL) -> MacOSRelease? {
+        let name = file.lastPathComponent.lowercased()
+        let tokens: [(MacOSRelease, [String])] = all.map { release in
+            switch release.id {
+            case "22G120": return (release, ["22g120", "13.6", "ventura"])
+            case "23G93": return (release, ["23g93", "14.6.1", "sonoma"])
+            case "24G90": return (release, ["24g90", "15.6.1", "sequoia"])
+            case "25G83": return (release, ["25g83", "26.6.2", "tahoe"])
+            case "26B123": return (release, ["26b123", "27.2"])
+            default: return (release, [release.id.lowercased()])
+            }
+        }
+        return tokens.first(where: { $0.1.contains(where: name.contains) })?.0
+    }
+
+    nonisolated static func isMatchingIPSW(_ file: URL, release: MacOSRelease) -> Bool {
+        matchingRelease(for: file)?.id == release.id
+    }
+
+    nonisolated static func ipswProblem(_ file: URL) -> String? {
+        guard matchingRelease(for: file) != nil else {
+            return "This file is not a recognised Henge macOS restore image. Choose an Apple IPSW whose filename includes its supported build or version."
+        }
+        return nil
+    }
 
     /// The size of the image on this iPhone, if a whole one is there (the listed sizes are rounded).
     static func imageSize(_ r: MacOSRelease) -> Int64? {
@@ -86,6 +123,10 @@ final class Installer: NSObject, ObservableObject {
     static func haveImage(_ r: MacOSRelease) -> Bool { imageSize(r) != nil }
 
     static func deleteImage(_ r: MacOSRelease) {
+        if let custom = DownloadStorage.currentIPSW, isMatchingIPSW(custom, release: r) {
+            DownloadStorage.shared.clearCustomIPSW()
+            return
+        }
         try? FileManager.default.removeItem(at: imagePath(r))
         try? FileManager.default.removeItem(at: partPath(r))
     }
@@ -132,8 +173,23 @@ final class Installer: NSObject, ObservableObject {
         return n > 0 ? n : nil
     }
 
-    /// Free space an install takes: the new Mac's disk, and the download if it is not here yet.
-    static func spaceNeeded(_ r: MacOSRelease) -> Int64 { (haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0)) + r.macBytes }
+    /// Bytes still needed for a download. A selected local IPSW is already on
+    /// a user-managed volume and never gets copied into Henge's sandbox.
+    static func downloadNeeded(_ r: MacOSRelease) -> Int64 {
+        if DownloadStorage.currentIPSW != nil { return 0 }
+        return haveImage(r) ? 0 : max(r.bytes - (partSize(r) ?? 0), 0)
+    }
+
+    /// Internal space needed for this install. With an external root selected,
+    /// the restore image and sparse VM disk are both created on that volume.
+    static func internalSpaceNeeded(_ r: MacOSRelease) -> Int64 {
+        if DownloadStorage.usingExternalStorage { return 0 }
+        return downloadNeeded(r) + r.macBytes
+    }
+
+    static func spaceNeeded(_ r: MacOSRelease) -> Int64 {
+        downloadNeeded(r) + r.macBytes
+    }
 
     func reset() { if !busy { phase = .idle } }
 
@@ -165,7 +221,7 @@ final class Installer: NSObject, ObservableObject {
                 made = mac
                 phase = .installing
                 try await install(mac, ipsw: ipsw, cpus: cpus)
-                if !keepImage { try? FileManager.default.removeItem(at: ipsw) }
+                if !keepImage && DownloadStorage.currentIPSW == nil { try? FileManager.default.removeItem(at: ipsw) }
                 HengeLog.log("install", "\(name): installed \(release.name)")
                 phase = .done("\(release.name) is installed on \(name). Quit Henge (swipe it away) and open it again, then tap Start.")
             } catch {
@@ -178,20 +234,46 @@ final class Installer: NSObject, ObservableObject {
     }
 
     private func checkSpace(_ r: MacOSRelease) throws {
-        let free = (try? URL(fileURLWithPath: NSHomeDirectory()).resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
-            .volumeAvailableCapacityForImportantUsage ?? 0
-        let needed = Self.spaceNeeded(r)
-        if free > 0 && free < needed {
-            throw message("This install needs about \(ByteText.string(UInt64(needed))) free; this \(Device.name) has \(ByteText.string(UInt64(free))).")
+        let storage = DownloadStorage.shared
+        storage.checkReachability()
+        if storage.isExternal && !storage.isReachable {
+            throw message("External storage \(storage.customDirectoryName.map { "'\($0)' " } ?? "")is disconnected. Reconnect it or choose internal storage.")
+        }
+        if let custom = storage.customIPSWURL {
+            guard storage.customIPSWReachable else {
+                throw message("The selected IPSW is disconnected. Reconnect its storage and try again.")
+            }
+            guard Self.isMatchingIPSW(custom, release: r) else {
+                throw message(Self.ipswProblem(custom) ?? "The selected IPSW does not match the chosen macOS version.")
+            }
+        }
+
+        let internalFree = storage.internalAvailableSpace ?? 0
+        let internalNeeded = Self.internalSpaceNeeded(r)
+        if internalFree > 0 && internalFree < internalNeeded {
+            throw message("This install needs about \(ByteText.string(UInt64(internalNeeded))) free on this \(Device.name); this \(Device.name) has \(ByteText.string(UInt64(internalFree))).")
+        }
+        if storage.isExternal {
+            let externalFree = storage.externalAvailableSpace ?? 0
+            let externalNeeded = Self.spaceNeeded(r)
+            if externalFree > 0 && externalFree < externalNeeded {
+                throw message("External storage needs about \(ByteText.string(UInt64(externalNeeded))) free; it has \(ByteText.string(UInt64(externalFree))).")
+            }
         }
     }
 
     // MARK: Download
 
     private func download(_ r: MacOSRelease) async throws -> URL {
+        if let custom = DownloadStorage.currentIPSW, Self.isMatchingIPSW(custom, release: r) {
+            HengeLog.log("install", "using selected local IPSW: \(custom.lastPathComponent)")
+            return custom
+        }
         let dest = Self.imagePath(r)
         try FileManager.default.createDirectory(at: Self.imageDirectory, withIntermediateDirectories: true)
-        Machines.excludeFromBackup(Self.imageDirectory)
+        if !DownloadStorage.usingExternalStorage {
+            Machines.excludeFromBackup(Self.imageDirectory)
+        }
         if Self.haveImage(r) {
             HengeLog.log("install", "using the downloaded \(r.name)")
             return dest
@@ -231,11 +313,15 @@ final class Installer: NSObject, ObservableObject {
     private func prepare(name: String, ramMB: Int, rom: URL) throws -> VirtualMac {
         // A new machine identity, as VZMacMachineIdentifier makes one: a random ECID.
         let ecid = UInt64.random(in: 1 << 40 ..< 1 << 62)
-        var mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: ramMB, diskBytes: 64 << 30)
+        var mac = VirtualMac(name: name, ecid: ecid, seed: 0, ramMB: ramMB, diskBytes: 64 << 30,
+                             storageBookmark: DownloadStorage.currentRootBookmark,
+                             storagePath: DownloadStorage.usingExternalStorage ? DownloadStorage.currentRoot.path : nil)
         (mac.screenWidth, mac.screenHeight) = Device.fittingScreen
         let fm = FileManager.default
         try fm.createDirectory(at: mac.directory, withIntermediateDirectories: true)
-        Machines.excludeFromBackup(Machines.root)
+        if mac.storageBookmark == nil {
+            Machines.excludeFromBackup(Machines.root)
+        }
         try? fm.removeItem(at: mac.rom)
         try fm.copyItem(at: rom, to: mac.rom)
         guard fm.createFile(atPath: mac.disk.path, contents: nil) else { throw message("Cannot create the disk.") }
