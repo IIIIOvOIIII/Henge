@@ -179,7 +179,12 @@ static inline void seed_cpu(HvCpu *cpu, uint64_t seed, uint64_t sp) {
 /* Native reference. Darwin may clear x18 on a context switch, so run until two
    runs agree. reset (may be NULL) puts guest memory back before each run. */
 static inline void run_native(const TestProgram *p, const HvCpu *init, HvCpu *out, void (*reset)(void)) {
-    HvCpu a, b;
+    /* HvCpu contains the full software TLB. Keeping the two reference states
+       on the stack makes test_jit's inlined main exceed the default macOS
+       8-MB stack limit and crash before main when the test is run directly.
+       The tests are single-threaded, so static storage keeps the reference
+       run out of the stack without changing its behavior. */
+    static HvCpu a, b;
     for (int tries = 0; tries < 10; tries++) {
         if (reset) reset();
         a = *init;
