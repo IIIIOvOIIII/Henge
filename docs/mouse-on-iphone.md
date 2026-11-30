@@ -61,3 +61,13 @@ pointer over the Mac is made at all. Whether iOS then hides AssistiveTouch's poi
 through HID++, Henge ignores GameController's copy of it, so no click arrives twice. Another brand's mouse
 can get the same treatment if it carries a vendor channel; its services show up in the log as
 `[mouse-bt] ... services: [...]`.
+
+## Build 1130.2 test candidate
+
+The nominated test mouse is Logitech MX Anywhere 3S. This model has not been connected to an iPhone in this development environment. Capability discovery chooses any control reporting forced raw-XY support when the MX Master gesture control is absent. HID++ becomes the active input source only after the raw-motion configuration is acknowledged. Failed setup restores the attempted diversions and leaves system input available through AssistiveTouch.
+
+Movement, buttons, and both wheel axes use the guest USB mouse after enumeration. Before enumeration they use the existing virtio route. The iPhone Settings screen now exposes pointer speed, scroll speed and reverse scrolling. Vendor motion uses the pointer-speed setting, and vendor wheel events use the same sensitivity and routing as physical mouse events. Back and forward controls are mapped when exposed by the mouse.
+
+Pair the MX Anywhere 3S to the iPhone in iOS Settings. Start a Mac in Henge, accept the Bluetooth permission request and try moving, clicking and scrolling with AssistiveTouch off. If the log reports raw motion unavailable or the mouse cannot control the Mac, enable AssistiveTouch and repeat. Save Henge's logs after testing so the HID++ feature indices, control capabilities, successful settings and actual motion events can be matched to the mouse firmware.
+
+Verify primary click, context menu, middle click, hold-and-drag, slow wheel scrolling, reverse scrolling, disconnect/reconnect and returning from another app. When leaving the Mac session, verify the mouse controls iOS again. The diagnostics and native checks establish source behavior; physical radio delivery, system pointer hiding and the exact MX Anywhere 3S firmware still require this device run.

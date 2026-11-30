@@ -150,6 +150,7 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        guard wanted, !suspended || onExternalDisplay, known[peripheral.identifier] != nil else { return }
         let chars = service.characteristics ?? []
         HengeLog.log("mouse-bt", "\(peripheral.name ?? "?") \(service.uuid.uuidString): \(chars.map { "\($0.uuid.uuidString) props \($0.properties.rawValue)" })")
         guard service.uuid == Self.logitechService, let report = chars.first(where: { $0.uuid == Self.logitechReport }) else { return }
