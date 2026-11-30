@@ -27,6 +27,8 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var onExternalDisplay = false
     private var known: [UUID: CBPeripheral] = [:]
     private var drivers: [UUID: HIDPPMouse] = [:]
+    private var retiring: [UUID: HIDPPMouse] = [:]
+    private var connectAttempts: [UUID: Int] = [:]
     private var observers: [NSObjectProtocol] = []
 
     func start() {
@@ -89,17 +91,29 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func releaseAll() {
-        for driver in drivers.values { driver.restore() }
+        let releasing = drivers
         drivers.removeAll()
-        for p in known.values { central?.cancelPeripheralConnection(p) }
+        for (id, driver) in releasing {
+            retiring[id] = driver
+            driver.restore { [weak self, weak driver] in
+                guard let self, let driver, self.retiring[id] === driver else { return }
+                self.retiring[id] = nil
+                if self.known[id] == nil { self.central?.cancelPeripheralConnection(driver.peripheral) }
+                if self.wanted && (!self.suspended || self.onExternalDisplay) { self.scan() }
+            }
+        }
+        for (id, p) in known where releasing[id] == nil && retiring[id] == nil {
+            central?.cancelPeripheralConnection(p)
+        }
         known.removeAll()
+        connectAttempts.removeAll()
         DispatchQueue.main.async { HardwareMouse.shared.releaseButtons() }
     }
 
     private func scan() {
         guard let central, central.state == .poweredOn, wanted, !suspended || onExternalDisplay else { return }
         for service in Self.lookups {
-            for p in central.retrieveConnectedPeripherals(withServices: [service]) where known[p.identifier] == nil {
+            for p in central.retrieveConnectedPeripherals(withServices: [service]) where known[p.identifier] == nil && retiring[p.identifier] == nil {
                 HengeLog.log("mouse-bt", "found \(p.name ?? p.identifier.uuidString) by \(service.uuidString)")
                 known[p.identifier] = p
                 p.delegate = self
@@ -111,10 +125,7 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     func centralManagerDidUpdateState(_ central: CBCentralManager) {
         HengeLog.log("mouse-bt", "Bluetooth state \(central.state.rawValue)")
         if central.state == .poweredOn { scan() } else {
-            for id in drivers.keys { HardwareMouse.shared.vendorChannel(id, open: false) }
-            drivers.removeAll()
-            known.removeAll()
-            DispatchQueue.main.async { HardwareMouse.shared.releaseButtons() }
+            releaseAll()
         }
     }
 
@@ -129,13 +140,21 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
         HengeLog.log("mouse-bt", "could not connect to \(peripheral.name ?? "?"): \(error?.localizedDescription ?? "?")")
-        known[peripheral.identifier] = nil
+        let id = peripheral.identifier
+        let attempt = (connectAttempts[id] ?? 0) + 1
+        connectAttempts[id] = attempt
+        guard attempt < 3 else { known[id] = nil; return }
+        queue.asyncAfter(deadline: .now() + Double(attempt)) { [weak self] in
+            guard let self, self.wanted, !self.suspended || self.onExternalDisplay,
+                  self.known[id] === peripheral, central.state == .poweredOn else { return }
+            central.connect(peripheral)
+        }
     }
 
     func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
         guard known[peripheral.identifier] != nil else { return }
         HengeLog.log("mouse-bt", "\(peripheral.name ?? "?") disconnected: \(error?.localizedDescription ?? "-")")
-        drivers[peripheral.identifier] = nil
+        drivers.removeValue(forKey: peripheral.identifier)?.restore()
         HardwareMouse.shared.vendorChannel(peripheral.identifier, open: false)
         DispatchQueue.main.async { HardwareMouse.shared.releaseButtons() }
         // A mouse that slept: this request waits for it to come back, and diversion is set up again then.
@@ -154,6 +173,7 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         let chars = service.characteristics ?? []
         HengeLog.log("mouse-bt", "\(peripheral.name ?? "?") \(service.uuid.uuidString): \(chars.map { "\($0.uuid.uuidString) props \($0.properties.rawValue)" })")
         guard service.uuid == Self.logitechService, let report = chars.first(where: { $0.uuid == Self.logitechReport }) else { return }
+        guard drivers[peripheral.identifier] == nil, retiring[peripheral.identifier] == nil else { return }
         let driver = HIDPPMouse(peripheral: peripheral, report: report, queue: queue)
         drivers[peripheral.identifier] = driver
         peripheral.setNotifyValue(true, for: report)
@@ -172,6 +192,7 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
 
     func peripheral(_ peripheral: CBPeripheral, didWriteValueFor characteristic: CBCharacteristic, error: Error?) {
         if let error { HengeLog.log("mouse-bt", "\(peripheral.name ?? "?") write failed: \(error.localizedDescription)") }
+        (drivers[peripheral.identifier] ?? retiring[peripheral.identifier])?.wrote()
     }
 }
 
@@ -198,7 +219,7 @@ final class HIDPPMouse {
     /// The software id in each request. A notification carries 0, so a reply is told from an event by it.
     private static let softwareID: UInt8 = 0x0A
 
-    private let peripheral: CBPeripheral
+    fileprivate let peripheral: CBPeripheral
     private let report: CBCharacteristic
     private let queue: DispatchQueue
     private var name: String { peripheral.name ?? "Logitech mouse" }
@@ -219,6 +240,10 @@ final class HIDPPMouse {
     private var active = false
     private var stopped = true
     private var motionReady = false
+    private var writesInFlight = 0
+    private var restoring = false
+    private var restoreDone: (() -> Void)?
+    private var restoreTimeout: DispatchWorkItem?
 
     init(peripheral: CBPeripheral, report: CBCharacteristic, queue: DispatchQueue) {
         self.peripheral = peripheral
@@ -229,7 +254,7 @@ final class HIDPPMouse {
     // MARK: Set up
 
     func begin() {
-        guard pending == nil else { return }
+        guard pending == nil, !restoring else { return }
         HengeLog.log("mouse-hidpp", "\(name): setting up; longest write \(peripheral.maximumWriteValueLength(for: .withResponse)) with response, \(peripheral.maximumWriteValueLength(for: .withoutResponse)) without")
         stopped = false
         active = false
@@ -341,7 +366,14 @@ final class HIDPPMouse {
     }
 
     /// Hands the mouse back to iOS. Writes without waiting for answers, so it works on the way out of the app.
-    func restore() {
+    func restore(completion: (() -> Void)? = nil) {
+        if restoring {
+            let previous = restoreDone
+            restoreDone = { previous?(); completion?() }
+            return
+        }
+        restoring = true
+        restoreDone = completion
         stopped = true
         timeout?.cancel()
         timeout = nil
@@ -358,7 +390,29 @@ final class HIDPPMouse {
         diverted.removeAll()
         analytics.removeAll()
         heldDiverted.removeAll()
-        HengeLog.log("mouse-hidpp", "\(name): handed back to iOS")
+        if writesInFlight == 0 { finishRestore() }
+        else {
+            let item = DispatchWorkItem { [weak self] in self?.finishRestore() }
+            restoreTimeout = item
+            queue.asyncAfter(deadline: .now() + 1, execute: item)
+        }
+    }
+
+    func wrote() {
+        writesInFlight = max(0, writesInFlight - 1)
+        if restoring && writesInFlight == 0 { finishRestore() }
+    }
+
+    private func finishRestore() {
+        guard restoring else { return }
+        let confirmed = writesInFlight == 0
+        restoring = false
+        restoreTimeout?.cancel()
+        restoreTimeout = nil
+        let done = restoreDone
+        restoreDone = nil
+        HengeLog.log("mouse-hidpp", "\(name): release writes \(confirmed ? "acknowledged" : "timed out")")
+        done?()
     }
 
     // MARK: Requests
@@ -390,6 +444,7 @@ final class HIDPPMouse {
         var frame: [UInt8] = [feature, function << 4 | Self.softwareID] + params
         frame += [UInt8](repeating: 0, count: max(0, Self.frameLength - frame.count))
         logFrame("out", frame)
+        writesInFlight += 1
         peripheral.writeValue(Data(frame), for: report, type: .withResponse)
     }
 
