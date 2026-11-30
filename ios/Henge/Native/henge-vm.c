@@ -334,12 +334,23 @@ void henge_vm_stop(void) {
     pthread_rwlock_unlock(&api_lock);
 }
 
+uint64_t henge_vm_ram_mb(void) {
+    if (!lock_running()) return 0;
+    uint64_t mb = hv_vm_board()->ram_size >> 20;
+    pthread_rwlock_unlock(&api_lock);
+    return mb;
+}
+
 long henge_vm_balloon(long target_mb) {
     if (!lock_running()) return -1;
     HvVmapple *b = hv_vm_board();
     long actual = -1;
     if (b->balloon) {
-        if (target_mb >= 0) hv_virtio_balloon_set_target(b->balloon, (uint64_t)target_mb << 20);
+        if (target_mb >= 0) {
+            uint64_t bytes = (uint64_t)target_mb << 20;
+            if (bytes > b->ram_size / 2) bytes = b->ram_size / 2;
+            hv_virtio_balloon_set_target(b->balloon, bytes);
+        }
         actual = (long)(hv_virtio_balloon_actual(b->balloon) >> 20);
     }
     pthread_rwlock_unlock(&api_lock);

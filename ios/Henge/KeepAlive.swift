@@ -164,9 +164,8 @@ enum MemoryRelief {
     private static var level = 0
 
     private static var capMB: Int {
-        // Keep at least half of physical memory available to iOS and cap the
-        // request so a balloon cannot make the Guest unusable.
-        min(Int(ProcessInfo.processInfo.physicalMemory >> 21), 2048)
+        // Keep at least half of the actual running guest RAM available.
+        min(Int(henge_vm_ram_mb() / 2), 2048)
     }
 
     static func pressure(_ newLevel: Int) {
