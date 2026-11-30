@@ -23,14 +23,17 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     private var central: CBCentralManager?
     // The rest is the queue's.
     private var wanted = false
+    private var suspended = false
     private var onExternalDisplay = false
     private var known: [UUID: CBPeripheral] = [:]
     private var drivers: [UUID: HIDPPMouse] = [:]
     private var observers: [NSObjectProtocol] = []
 
     func start() {
+        let background = UIApplication.shared.applicationState == .background
         queue.async { [self] in
             wanted = true
+            suspended = background
             if central == nil {
                 central = CBCentralManager(delegate: self, queue: queue)
             } else {
@@ -66,7 +69,11 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func setExternalDisplay(_ on: Bool) {
-        queue.async { [self] in onExternalDisplay = on }
+        queue.async { [self] in
+            onExternalDisplay = on
+            if suspended && !on { releaseAll() }
+            else if wanted { scan() }
+        }
     }
 
     private func suspend() {
@@ -74,11 +81,11 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
         // phone scene while the external monitor stays live; keep the BLE mouse connected for the Mac.
         // Synchronous, so the writes are queued before the app is suspended. If iOS kills Henge before they go
         // out, turning the mouse off and on hands it back, since none of the diversion is persistent.
-        queue.sync { if wanted && !onExternalDisplay { releaseAll() } }
+        queue.sync { suspended = true; if wanted && !onExternalDisplay { releaseAll() } }
     }
 
     private func resume() {
-        queue.async { [self] in if wanted { scan() } }
+        queue.async { [self] in suspended = false; if wanted { scan() } }
     }
 
     private func releaseAll() {
@@ -90,7 +97,7 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     private func scan() {
-        guard let central, central.state == .poweredOn, wanted else { return }
+        guard let central, central.state == .poweredOn, wanted, !suspended || onExternalDisplay else { return }
         for service in Self.lookups {
             for p in central.retrieveConnectedPeripherals(withServices: [service]) where known[p.identifier] == nil {
                 HengeLog.log("mouse-bt", "found \(p.name ?? p.identifier.uuidString) by \(service.uuidString)")
@@ -112,6 +119,10 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        guard wanted, !suspended || onExternalDisplay, known[peripheral.identifier] != nil else {
+            central.cancelPeripheralConnection(peripheral)
+            return
+        }
         HengeLog.log("mouse-bt", "connected to \(peripheral.name ?? "?")")
         peripheral.discoverServices(nil)
     }
@@ -132,6 +143,7 @@ final class VendorMice: NSObject, CBCentralManagerDelegate, CBPeripheralDelegate
     }
 
     func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        guard wanted, !suspended || onExternalDisplay, known[peripheral.identifier] != nil else { return }
         let list = peripheral.services ?? []
         HengeLog.log("mouse-bt", "\(peripheral.name ?? "?") services: \(list.map(\.uuid.uuidString)) \(error?.localizedDescription ?? "")")
         for s in list { peripheral.discoverCharacteristics(nil, for: s) }
@@ -204,6 +216,8 @@ final class HIDPPMouse {
     private var heldDiverted: Set<UInt16> = []
     private var thumbRest: Int = 0, thumbPerDetent: Int = 0
     private var active = false
+    private var stopped = true
+    private var motionReady = false
 
     init(peripheral: CBPeripheral, report: CBCharacteristic, queue: DispatchQueue) {
         self.peripheral = peripheral
@@ -216,7 +230,9 @@ final class HIDPPMouse {
     func begin() {
         guard pending == nil else { return }
         HengeLog.log("mouse-hidpp", "\(name): setting up; longest write \(peripheral.maximumWriteValueLength(for: .withResponse)) with response, \(peripheral.maximumWriteValueLength(for: .withoutResponse)) without")
+        stopped = false
         active = false
+        motionReady = false
         HardwareMouse.shared.vendorChannel(peripheral.identifier, open: false)
         diverted.removeAll()
         analytics.removeAll()
@@ -244,7 +260,7 @@ final class HIDPPMouse {
     /// The root feature (index 0), function 0: a feature's index, 0 when the mouse lacks it.
     private func feature(_ id: Feature, then: @escaping (UInt8) -> Void) {
         request(0, 0, [UInt8(id.rawValue >> 8), UInt8(id.rawValue & 0xFF)]) { reply in
-            then(reply.map { $0[0] } ?? 0)
+            then(reply?.first ?? 0)
         }
     }
 
@@ -289,11 +305,11 @@ final class HIDPPMouse {
     private func apply(_ steps: ArraySlice<(UInt16, UInt8, UInt8)>) {
         guard let step = steps.first else { return setUpWheels() }
         let (cid, flags, analyticsFlags) = step
+        // Track attempts too: a setting can reach the mouse before its acknowledgement.
+        diverted.append(cid)
+        if analyticsFlags != 0 { analytics.append(cid) }
         request(reprogIndex, 3, [UInt8(cid >> 8), UInt8(cid & 0xFF), flags, 0, 0, analyticsFlags]) { [self] reply in
-            if reply != nil {
-                diverted.append(cid)
-                if analyticsFlags != 0 { analytics.append(cid) }
-            }
+            if reply != nil && flags & 0x50 == 0x50 { motionReady = true }
             HengeLog.log("mouse-hidpp", String(format: "\(name): control 0x%02X flags 0x%02X analytics 0x%02X: %@", cid, flags, analyticsFlags, reply == nil ? "refused" : "set"))
             apply(steps.dropFirst())
         }
@@ -301,6 +317,11 @@ final class HIDPPMouse {
 
     private func setUpWheels() {
         let finish = { [self] in
+            guard motionReady else {
+                HengeLog.log("mouse-hidpp", "\(name): raw motion is unavailable; use AssistiveTouch for system mouse input")
+                restore()
+                return
+            }
             active = true
             HardwareMouse.shared.vendorChannel(peripheral.identifier, open: true)
             HengeLog.log("mouse-hidpp", "\(name): passing through (\(diverted.count) controls, wheel \(wheelIndex != 0), thumbwheel \(thumbIndex != 0))")
@@ -309,7 +330,7 @@ final class HIDPPMouse {
             guard thumbIndex != 0 else { return finish() }
             // Info: native resolution, diverted resolution (increments per turn).
             request(thumbIndex, 0, []) { [self] info in
-                let diverted = info.map { Int($0[2]) << 8 | Int($0[3]) } ?? 0
+                let diverted = info.flatMap { $0.count >= 4 ? Int($0[2]) << 8 | Int($0[3]) : nil } ?? 0
                 thumbPerDetent = max(1, diverted / 24) // a wheel's detents per turn, so a turn scrolls about as far
                 request(thumbIndex, 2, [0x01, 0x00]) { _ in finish() }
             }
@@ -320,9 +341,13 @@ final class HIDPPMouse {
 
     /// Hands the mouse back to iOS. Writes without waiting for answers, so it works on the way out of the app.
     func restore() {
+        stopped = true
+        timeout?.cancel()
+        timeout = nil
+        pending = nil
         HardwareMouse.shared.vendorChannel(peripheral.identifier, open: false)
-        guard !diverted.isEmpty || active else { return }
         active = false
+        motionReady = false
         for cid in diverted {
             let analyticsFlags: UInt8 = analytics.contains(cid) ? 0x02 : 0
             send(reprogIndex, 3, [UInt8(cid >> 8), UInt8(cid & 0xFF), 0xA2, 0, 0, analyticsFlags])
@@ -338,6 +363,8 @@ final class HIDPPMouse {
     // MARK: Requests
 
     private func request(_ feature: UInt8, _ function: UInt8, _ params: [UInt8], attempt: Int = 0, done: @escaping (Data?) -> Void) {
+        guard !stopped else { return }
+        timeout?.cancel()
         pending = (feature, function, attempt, done, params)
         send(feature, function, params)
         let item = DispatchWorkItem { [weak self] in self?.timedOut() }
@@ -346,7 +373,7 @@ final class HIDPPMouse {
     }
 
     private func timedOut() {
-        guard let p = pending else { return }
+        guard !stopped, let p = pending else { return }
         pending = nil
         if p.attempt == 0 {
             HengeLog.log("mouse-hidpp", "\(name): no answer; asking again")
@@ -358,6 +385,7 @@ final class HIDPPMouse {
     }
 
     private func send(_ feature: UInt8, _ function: UInt8, _ params: [UInt8]) {
+        guard peripheral.state == .connected else { return }
         var frame: [UInt8] = [feature, function << 4 | Self.softwareID] + params
         frame += [UInt8](repeating: 0, count: max(0, Self.frameLength - frame.count))
         logFrame("out", frame)
@@ -367,7 +395,7 @@ final class HIDPPMouse {
     func received(_ data: Data) {
         let bytes = [UInt8](data)
         logFrame("in", bytes)
-        guard bytes.count >= 2 else { return }
+        guard !stopped, bytes.count == Self.frameLength else { return }
         let feature = bytes[0], fnsw = bytes[1]
         let params = Data(bytes.dropFirst(2))
 
@@ -392,7 +420,8 @@ final class HIDPPMouse {
 
     private func finish(_ reply: Data?) {
         timeout?.cancel()
-        guard let p = pending else { return }
+        guard !stopped, let p = pending else { return }
+        timeout = nil
         pending = nil
         p.done(reply)
     }
@@ -440,13 +469,14 @@ final class HIDPPMouse {
         }
     }
 
-    /// A control id as the Mac's mouse button: left, right, middle. The virtio mouse has no back or forward,
-    /// so those stay the mouse's own.
+    /// Logitech controls map to the guest USB mouse's primary, secondary, middle and side buttons.
     private static func usbButton(_ cid: UInt16) -> UInt32? {
         switch cid {
         case 0x50: return 0
         case 0x51: return 1
         case 0x52: return 2
+        case 0x53: return 3
+        case 0x56: return 4
         default: return nil
         }
     }

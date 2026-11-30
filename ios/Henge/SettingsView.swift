@@ -64,7 +64,7 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
-                if Device.isPad {
+                Group {
                     Section("Mouse and Trackpad") {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Pointer speed")

@@ -241,7 +241,7 @@ final class HardwareMouse {
     static let shared = HardwareMouse()
     static let speedKey = "henge.mouse.speed"
     static let reverseKey = "henge.mouse.reverse"
-    static let scrollSpeedKey = "henge.mouse.scrollSpeed"
+    static let scrollSpeedKey = ScrollSensitivity.key
 
     private let queue = DispatchQueue(label: "henge.mouse", qos: .userInteractive)
     private var started = false
@@ -260,6 +260,8 @@ final class HardwareMouse {
     private var vendorChannels: Set<UUID> = [] // mice that pass through their maker's channel (VendorMice)
     private var movesLogged = 0
     private var vendorMovesLogged = 0
+    private var horizontalScroll = WheelScroll()
+    private var verticalScroll = WheelScroll()
     private var lastRoute: Bool?
 
     func start() {
@@ -277,6 +279,8 @@ final class HardwareMouse {
             self.buttonsLogged = 0
             self.restX = 0; self.restY = 0; self.restWheel = 0; self.restPan = 0
             self.lastScrollFirst = 0; self.lastScrollSecond = 0
+            self.horizontalScroll = WheelScroll()
+            self.verticalScroll = WheelScroll()
             self.lastRoute = nil
             self.movesLogged = 0
         }
@@ -336,6 +340,7 @@ final class HardwareMouse {
     private func attach(_ mouse: GCMouse) {
         guard let input = mouse.mouseInput, !mice.contains(where: { $0 === mouse }) else { return }
         mice.append(mouse)
+        if !Device.isPad { VendorMice.shared.start() }
         mouse.handlerQueue = queue
         let aux = input.auxiliaryButtons?.count ?? 0
         HengeLog.log("input", "mouse: \(mouse.vendorName ?? "?"), right button \(input.rightButton != nil), middle \(input.middleButton != nil), more buttons \(aux)")
@@ -400,28 +405,22 @@ final class HardwareMouse {
     func vendorMoved(_ dx: Int32, _ dy: Int32) {
         queue.async { [self] in
             if vendorMovesLogged < 8 { vendorMovesLogged += 1; HengeLog.log("input", "vendor mouse moved \(dx), \(dy)") }
-            henge_vm_mouse_move(dx, dy)
+            self.moved(Float(dx), -Float(dy))
         }
     }
 
     /// 0 left, 1 right, 2 middle.
     func vendorButton(_ button: UInt32, _ pressed: Bool) {
-        queue.async { [self] in self.button(Int32(button), pressed) }
+        queue.async { [self] in
+            if button < 3 { self.button(Int32(button), pressed) }
+            else if button < 5 { self.sideButton(button, pressed) }
+        }
     }
 
     /// Whole wheel detents, positive away from the user (wheel) and to the right (pan).
     func vendorScrolled(wheel: Int32, pan: Int32) {
         queue.async { [self] in
-            let configured = UserDefaults.standard.object(forKey: Self.scrollSpeedKey) == nil
-                ? 0.3 : UserDefaults.standard.double(forKey: Self.scrollSpeedKey)
-            let scale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
-            let way: Int32 = reverse ? -1 : 1
-            let units = { (n: Int32) in way * n.signum() * Self.wheelUnits(Float(abs(n)), scale: scale) }
-            if scrollsLogged < 24 {
-                scrollsLogged += 1
-                HengeLog.log("input", "vendor scroll: wheel \(wheel), pan \(pan)")
-            }
-            henge_vm_mouse_scroll(units(pan), units(wheel))
+            self.sendScroll(horizontal: Float(pan), vertical: Float(wheel))
         }
     }
 
@@ -488,43 +487,35 @@ final class HardwareMouse {
         let mostlyHorizontal = abs(second) > 2 * abs(first)
         let verticalRaw = verticalChanged && !mostlyHorizontal ? -first : 0
         let horizontalRaw = horizontalChanged && !mostlyVertical ? second : 0
+        sendScroll(horizontal: horizontalRaw, vertical: verticalRaw)
+    }
+
+    private func sendScroll(horizontal: Float, vertical: Float) {
+        guard horizontal.isFinite, vertical.isFinite else { return }
+        let configured = UserDefaults.standard.object(forKey: ScrollSensitivity.key) as? Double
+            ?? ScrollSensitivity.defaultValue
+        let scale = ScrollSensitivity.clamped(configured)
         let way: Float = reverse ? -1 : 1
-        let configured = UserDefaults.standard.object(forKey: Self.scrollSpeedKey) == nil
-            ? 0.3 : UserDefaults.standard.double(forKey: Self.scrollSpeedKey) // the session's slider changes it live
-        let scrollScale = Float(configured.isFinite ? min(max(configured, 0.1), 1.5) : 0.3)
         if usbRoute() {
-            // The USB mouse takes wheel detents, and macOS accelerates them as it does a real wheel's.
-            // A wheel's notch is one raw unit; a trackpad's smaller steps add up until they make one.
-            let perUnit = scrollScale / 0.3
-            restWheel += verticalRaw * way * perUnit // positive is away from the user, as the virtio wheel's is
-            restPan += horizontalRaw * way * perUnit
+            restWheel += max(-16, min(16, vertical)) * way * Float(scale / ScrollSensitivity.defaultValue)
+            restPan += max(-16, min(16, horizontal)) * way * Float(scale / ScrollSensitivity.defaultValue)
             let wheel = max(-16, min(16, restWheel.rounded(.towardZero)))
             let pan = max(-16, min(16, restPan.rounded(.towardZero)))
             restWheel -= wheel
             restPan -= pan
-            if abs(restWheel) > 4 { restWheel = 0 } // a capped burst doesn't play on afterwards
+            if abs(restWheel) > 4 { restWheel = 0 }
             if abs(restPan) > 4 { restPan = 0 }
-            if scrollsLogged < 24 {
-                scrollsLogged += 1
-                HengeLog.log("input", "scroll raw: \(first), \(second); usb detents: \(Int(pan)), \(Int(wheel))")
-            }
             if wheel != 0 || pan != 0 { henge_vm_usb_mouse_scroll(Int32(wheel), Int32(pan)) }
-            return
+        } else {
+            let x = horizontalScroll.units(for: horizontal * way, sensitivity: scale)
+            let y = verticalScroll.units(for: vertical * way, sensitivity: scale)
+            if x != 0 || y != 0 { henge_vm_mouse_scroll(x, y) }
         }
-        // macOS accelerates virtio wheel units roughly quadratically, so use a tunable square root
-        // and cap each event to keep a small pad gesture from jumping across a page.
-        let horizontal = Int32(way) * Self.wheelUnits(horizontalRaw, scale: scrollScale)
-        let vertical = Int32(way) * Self.wheelUnits(verticalRaw, scale: scrollScale)
         if scrollsLogged < 24 {
             scrollsLogged += 1
-            HengeLog.log("input", "scroll raw: \(first), \(second); units: \(horizontal), \(vertical)")
+            HengeLog.log("input", "physical scroll: horizontal \(horizontal), vertical \(vertical), sensitivity \(scale)")
         }
-        if horizontal != 0 || vertical != 0 { henge_vm_mouse_scroll(horizontal, vertical) }
     }
 
-    private static func wheelUnits(_ value: Float, scale: Float) -> Int32 {
-        guard value.isFinite else { return 0 }
-        let units = Int32(min(32, (22 * scale * abs(value).squareRoot()).rounded()))
-        return value < 0 ? -units : units
-    }
+
 }

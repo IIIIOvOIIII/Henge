@@ -84,3 +84,12 @@ Artifacts downloaded under `build/distribution/1130.1/` (ignored by git).
 - TIPA SHA256 `896073a86903e59845e3b75a7ed16aec2f8d87cb8d884509a825fa2673b28ee4`
 
 The final Actions workflow is the repository's existing build workflow. Native regression checks were run locally because the available OAuth authorization could not add workflow steps. Earlier runs against a2423c6 are superseded by the exact-source final run linked here.
+
+## iPhone Bluetooth mouse development, build 1130.2
+
+- Current work: Integrate PR #191 at 09b7aef5 for iPhone Bluetooth input on the existing repair branch. Test device nominated by the user is Logitech MX Anywhere 3S.
+- Expected result: Preserve earlier renderer/memory/input fixes, add vendor HID++ and USB mouse routing, verify native regression and build IPA through the existing Actions workflow.
+- Result: Partial. Upstream commits integrated with attribution and conflicts resolved. USB mouse, Bluetooth permissions, audio recovery and input diagnostics are included. Further fixes unify HID++ movement/scroll with USB routing, expose mouse settings on iPhone, retain existing scroll accumulation, cancel pending HID++ configuration on release and require acknowledged raw-motion setup before suppressing system input.
+- Next step: Complete targeted USB/HID++ regression checks, run the Actions build for an exact commit, verify downloaded IPA identity and signature.
+
+Execution bounds remain five recovery attempts per failure class. Compile/tests are local where supported; iOS compilation uses GitHub Actions because this host has Command Line Tools without Xcode. Physical MX Anywhere 3S input, AssistiveTouch cursor hiding and firmware-specific HID++ behavior await user device testing.
