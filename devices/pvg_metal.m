@@ -307,6 +307,27 @@ static IOSurfaceRef make_packed_iosurface(HvObject *surface, id<MTLDevice> devic
     return made;
 }
 
+/* A proxy can still be unavailable on an older Metal implementation. Keep
+   the fallback deterministic instead of exposing allocator contents as a
+   magenta/garbled frame. */
+static void clear_private_texture(id<MTLCommandQueue> queue, id<MTLTexture> texture) {
+    if (!queue || !texture) return;
+    MTLPixelFormat f = texture.pixelFormat;
+    if (f != MTLPixelFormatRGBA8Unorm && f != MTLPixelFormatRGBA8Unorm_sRGB &&
+        f != MTLPixelFormatBGRA8Unorm && f != MTLPixelFormatBGRA8Unorm_sRGB &&
+        f != MTLPixelFormatRGBA16Float) return;
+    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = texture;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLCommandBuffer> cb = [queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:pass];
+    [encoder endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
 static double now_seconds(void) {
     return (double)clock_gettime_nsec_np(CLOCK_MONOTONIC) * 1e-9;
 }
@@ -1328,7 +1349,12 @@ static uint32_t *surface_pages(HvPvgLite *lite, uint32_t list, uint64_t n) {
     if (!o->object) {
         [self complain:[NSString stringWithFormat:@"surface %llu: format %lu row %llu not possible", h.mapping, (unsigned long)t.pixelFormat, surface->row]];
         t.storageMode = MTLStorageModePrivate;
-        o->object = [device newTextureWithDescriptor:t]; /* something to bind: it stays empty */
+        MTLPixelFormat f = t.pixelFormat;
+        if (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB ||
+            f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA16Float)
+            t.usage |= MTLTextureUsageRenderTarget;
+        o->object = [device newTextureWithDescriptor:t];
+        clear_private_texture(queue, o->object);
     }
     if (!plane) mapped_textures[@(h.mapping)] = o->object;
 }
@@ -2698,7 +2724,9 @@ static NSString *const screen_shaders = @"#include <metal_stdlib>\n"
                 half ? "RGBA16Float" : "BGRA8Unorm", surface->surface_w, surface->surface_h, mw, mh);
     }
     if (!surface->scanout) {
-        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:half ? MTLPixelFormatRGBA16Float : MTLPixelFormatBGRA8Unorm
+        MTLPixelFormat screen_format = half ? MTLPixelFormatRGBA16Float
+                                            : surface->fourcc == 'RGBA' ? MTLPixelFormatRGBA8Unorm : MTLPixelFormatBGRA8Unorm;
+        MTLTextureDescriptor *t = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:screen_format
                                                                                      width:surface->surface_w height:surface->surface_h mipmapped:NO];
         t.storageMode = MTLStorageModeShared;
         t.usage = MTLTextureUsageShaderRead;
