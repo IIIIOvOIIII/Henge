@@ -585,12 +585,37 @@ static void locks_sweep(void) { /* caller holds lock_mu */
     }
 }
 
-/* The token a request presents, if any: Lock-Token header, else the first <...> in If. */
-static void presented_token(Request *r, char *out, size_t cap) {
-    const char *src = r->lock_token[0] ? r->lock_token : r->if_header;
+/* Extract one lock token from Lock-Token or the first token in If. Return 1 when one was
+   present, 0 when the header was absent, and -1 for a malformed or unsafe token. The value is
+   later echoed in an HTTP header, so control characters must never enter the table. */
+static int token_value(const char *src, char *out, size_t cap) {
+    if (!src || !*src) return 0;
     const char *a = strchr(src, '<'), *b = a ? strchr(a, '>') : NULL;
-    if (a && b) snprintf(out, cap, "%.*s", (int)(b - a - 1), a + 1);
-    else snprintf(out, cap, "%s", r->lock_token);
+    const char *value = a ? a + 1 : src;
+    size_t n = a ? (b && b > a + 1 ? (size_t)(b - value) : 0) : strlen(value);
+    if (!n || n >= cap || (a && !b)) return -1;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char c = (unsigned char)value[i];
+        if (c < 0x20 || c == 0x7f) return -1;
+    }
+    memcpy(out, value, n);
+    out[n] = 0;
+    return 1;
+}
+
+/* The token a request presents, if any: Lock-Token header, else the first <...> in If. */
+static int presented_token(const Request *r, char *out, size_t cap) {
+    const char *src = r->lock_token[0] ? r->lock_token : r->if_header;
+    return token_value(src, out, cap);
+}
+
+/* Does a lock at lock_path cover target? A depth-zero lock covers only itself. */
+static int path_covers(const char *lock_path, int depth_inf, const char *target) {
+    if (!strcmp(lock_path, target)) return 1;
+    if (!depth_inf) return 0;
+    size_t n = strlen(lock_path), target_len = strlen(target);
+    if (!n || target_len <= n || strncmp(target, lock_path, n) != 0) return 0;
+    return lock_path[n - 1] == '/' || target[n] == '/';
 }
 
 /* 1 when path (URL form) is write-locked by a token other than the presented one. A lock on
@@ -601,12 +626,7 @@ static int locked_by_other(const char *path, const char *token) {
     locks_sweep();
     int held = 0;
     for (LockEnt *e = lock_list; e && !held; e = e->next) {
-        int covers = !strcmp(e->path, path);
-        if (!covers && e->depth_inf) {
-            size_t n = strlen(e->path);
-            covers = !strncmp(path, e->path, n) && (e->path[n - 1] == '/' || path[n] == '/');
-        }
-        if (covers && strcmp(e->token, token)) held = 1;
+        if (path_covers(e->path, e->depth_inf, path) && strcmp(e->token, token)) held = 1;
     }
     pthread_mutex_unlock(&lock_mu);
     return held;
@@ -618,7 +638,8 @@ static int locked_by_other(const char *path, const char *token) {
    behind its own 423; the wire test caught it because a refused DELETE deleted the file.) */
 static int refuse_if_locked(Conn *c, Request *r, const char *path) {
     char token[160];
-    presented_token(r, token, sizeof token);
+    int token_state = presented_token(r, token, sizeof token);
+    if (token_state < 0) token[0] = 0;
     if (!locked_by_other(path, token)) return 0;
     if (body_discard(c, r) != 0) return -1;
     if (respond_empty(c, r, 423, "Locked") != 0) return -1;
@@ -634,8 +655,10 @@ static void add_lock_discovery(Text *t, const char *path) {
         if (strcmp(e->path, path)) continue;
         if (!any) { adds(t, "<D:lockdiscovery>"); any = 1; }
         addf(t, "<D:activelock><D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope>"
-                "<D:depth>%s</D:depth><D:timeout>Second-%ld</D:timeout><D:locktoken><D:href>%s</D:href></D:locktoken></D:activelock>",
-             e->depth_inf ? "infinity" : "0", (long)(e->expires - time(NULL)), e->token);
+                "<D:depth>%s</D:depth><D:timeout>Second-%ld</D:timeout><D:locktoken><D:href>",
+             e->depth_inf ? "infinity" : "0", (long)(e->expires - time(NULL)));
+        add_xml(t, e->token);
+        adds(t, "</D:href></D:locktoken></D:activelock>");
     }
     if (any) adds(t, "</D:lockdiscovery>");
     pthread_mutex_unlock(&lock_mu);
@@ -646,43 +669,71 @@ static int do_lock(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     static unsigned long counter;
     char token[128];
-    const char *open_ = strchr(r->if_header, '<'), *end = open_ ? strchr(open_, '>') : NULL;
-    if (open_ && end && (size_t)(end - open_) < sizeof token) { /* a refresh keeps its token */
-        snprintf(token, sizeof token, "%.*s", (int)(end - open_ - 1), open_ + 1);
-    } else {
+    int refresh = token_value(r->if_header, token, sizeof token);
+    if (refresh < 0) return respond_empty(c, r, 400, "Bad Request");
+    if (!refresh) {
         snprintf(token, sizeof token, "opaquelocktoken:henge-%lx-%lx", (unsigned long)time(NULL), __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
-    }
-    { /* register or refresh the lock this token names */
-        pthread_mutex_lock(&lock_mu);
-        locks_sweep();
-        LockEnt *e;
-        for (e = lock_list; e; e = e->next) if (!strcmp(e->token, token)) break;
-        if (!e) {
-            e = calloc(1, sizeof *e);
-            e->next = lock_list;
-            lock_list = e;
-        }
-        snprintf(e->path, sizeof e->path, "%s", r->path);
-        snprintf(e->token, sizeof e->token, "%s", token);
-        e->depth_inf = r->depth != 0;
-        e->expires = time(NULL) + LOCK_SECONDS;
-        pthread_mutex_unlock(&lock_mu);
     }
     int status = 200;
     char local[PATH_MAX];
     struct stat st;
     if (local_path(r->path, local, sizeof local) != 0) return respond_empty(c, r, 403, "Forbidden");
-    if (stat(local, &st) != 0) { /* locking a name that isn't there makes an empty file */
+    int missing = stat(local, &st) != 0;
+    int depth_inf = r->depth != 0;
+    LockEnt *owned = NULL;
+    pthread_mutex_lock(&lock_mu);
+    locks_sweep();
+    for (LockEnt *e = lock_list; e; e = e->next) {
+        if (!strcmp(e->token, token)) { owned = e; break; }
+    }
+    if (refresh && (!owned || strcmp(owned->path, r->path))) {
+        pthread_mutex_unlock(&lock_mu);
+        return respond_empty(c, r, 412, "Precondition Failed");
+    }
+    for (LockEnt *e = lock_list; e; e = e->next) {
+        if (e != owned && (path_covers(e->path, e->depth_inf, r->path) || path_covers(r->path, depth_inf, e->path))) {
+            pthread_mutex_unlock(&lock_mu);
+            return respond_empty(c, r, 423, "Locked");
+        }
+    }
+    if (owned) {
+        owned->depth_inf = depth_inf;
+        owned->expires = time(NULL) + LOCK_SECONDS;
+    } else {
+        owned = calloc(1, sizeof *owned);
+        if (!owned) {
+            pthread_mutex_unlock(&lock_mu);
+            return respond_empty(c, r, 507, "Insufficient Storage");
+        }
+        snprintf(owned->path, sizeof owned->path, "%s", r->path);
+        snprintf(owned->token, sizeof owned->token, "%s", token);
+        owned->depth_inf = depth_inf;
+        owned->expires = time(NULL) + LOCK_SECONDS;
+        owned->next = lock_list;
+        lock_list = owned;
+    }
+    pthread_mutex_unlock(&lock_mu);
+    if (missing) { /* locking a name that isn't there makes an empty file */
         int fd = open(local, O_CREAT | O_WRONLY, 0644);
-        if (fd < 0) return respond_empty(c, r, 409, "Conflict");
+        if (fd < 0) {
+            pthread_mutex_lock(&lock_mu);
+            if (!refresh) {
+                LockEnt **pp = &lock_list;
+                while (*pp && *pp != owned) pp = &(*pp)->next;
+                if (*pp == owned) *pp = owned->next, free(owned);
+            }
+            pthread_mutex_unlock(&lock_mu);
+            return respond_empty(c, r, 409, "Conflict");
+        }
         close(fd);
         status = 201;
     }
     Text t = {0};
     addf(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
-             "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>"
-             "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>%s</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>",
-         token);
+             "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>%s</D:depth>"
+             "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>", depth_inf ? "infinity" : "0");
+    add_xml(&t, token);
+    adds(&t, "</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>");
     char headers[256];
     snprintf(headers, sizeof headers, "Content-Type: application/xml; charset=utf-8\r\nLock-Token: <%s>\r\n", token);
     int rc = respond(c, r, status, status == 201 ? "Created" : "OK", headers, t.s, t.len);
@@ -938,7 +989,7 @@ static int handle(Conn *c, Request *r) {
     if (!strcmp(m, "UNLOCK")) {
         if (body_discard(c, r) != 0) return -1;
         char token[160];
-        presented_token(r, token, sizeof token);
+        if (presented_token(r, token, sizeof token) <= 0) return respond_empty(c, r, 400, "Bad Request");
         pthread_mutex_lock(&lock_mu);
         locks_sweep();
         LockEnt **pp = &lock_list;
