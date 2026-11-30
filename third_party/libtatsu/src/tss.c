@@ -1708,19 +1708,6 @@ static size_t tss_write_callback(char* data, size_t size, size_t nmemb, tss_resp
 
 plist_t tss_request_send(plist_t tss_request, const char* server_url_string)
 {
-	if (server_url_string) {
-		const char *allowed_prefix = "https://gs.apple.com";
-		size_t prefix_len = strlen(allowed_prefix);
-		if (strncmp(server_url_string, allowed_prefix, prefix_len) != 0) {
-			fprintf(stderr, "tss: refusing non-Apple HTTPS endpoint\n");
-			return NULL;
-		}
-		char boundary = server_url_string[prefix_len];
-		if (boundary != '\0' && boundary != '/' && boundary != '.' && boundary != '?') {
-			fprintf(stderr, "tss: refusing non-Apple HTTPS endpoint\n");
-			return NULL;
-		}
-	}
 	debug_plist(tss_request);
 
 	char* request = NULL;

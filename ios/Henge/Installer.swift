@@ -84,33 +84,9 @@ final class Installer: NSObject, ObservableObject {
         return imageDirectory.appendingPathComponent("\(r.id).ipsw")
     }
 
-    /// Apple restore filenames include the build or version. Reject unknown
-    /// files before the restore instead of feeding an arbitrary archive into
-    /// idevicerestore.
     nonisolated static func matchingRelease(for file: URL) -> MacOSRelease? {
-        let name = file.lastPathComponent.lowercased()
-        let tokens: [(MacOSRelease, [String])] = all.map { release in
-            switch release.id {
-            case "22G120": return (release, ["22g120", "13.6", "ventura"])
-            case "23G93": return (release, ["23g93", "14.6.1", "sonoma"])
-            case "24G90": return (release, ["24g90", "15.6.1", "sequoia"])
-            case "25G83": return (release, ["25g83", "26.6.2", "tahoe"])
-            case "26B123": return (release, ["26b123", "27.2"])
-            default: return (release, [release.id.lowercased()])
-            }
-        }
-        return tokens.first(where: { $0.1.contains(where: name.contains) })?.0
-    }
-
-    nonisolated static func isMatchingIPSW(_ file: URL, release: MacOSRelease) -> Bool {
-        matchingRelease(for: file)?.id == release.id
-    }
-
-    nonisolated static func ipswProblem(_ file: URL) -> String? {
-        guard matchingRelease(for: file) != nil else {
-            return "This file is not a recognised Henge macOS restore image. Choose an Apple IPSW whose filename includes its supported build or version."
-        }
-        return nil
+        guard let info = ipswInfo(file) else { return nil }
+        return MacOSRelease.all.first { $0.id == info.build }
     }
 
     /// The size of the image on this iPhone, if a whole one is there (the listed sizes are rounded).
@@ -156,12 +132,17 @@ final class Installer: NSObject, ObservableObject {
         func info(_ file: URL) -> IPSWInfo? {
             lock.lock()
             defer { lock.unlock() }
-            if let seen = known[file.path] { return seen }
+            let accessed = file.startAccessingSecurityScopedResource()
+            defer { if accessed { file.stopAccessingSecurityScopedResource() } }
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path) else { return nil }
+            let key = "\(file.path)|\(attributes[.size] ?? 0)|\(attributes[.modificationDate] ?? Date.distantPast)"
+            if let seen = known[key] { return seen }
             var version = [CChar](repeating: 0, count: 64)
             var build = [CChar](repeating: 0, count: 64)
             let found = hv_ipsw_info(file.path, &version, version.count, &build, build.count) == 0
                 ? IPSWInfo(version: String(cString: version), build: String(cString: build)) : nil
-            known[file.path] = .some(found)
+            if known.count > 128 { known.removeAll() }
+            if let found { known[key] = .some(found) }
             return found
         }
     }
@@ -344,7 +325,9 @@ final class Installer: NSObject, ObservableObject {
         // caches the ~15 GB it writes, so it fills all the memory it is given, and 10 GB of a 12 GB iPhone's RAM in use
         // (it is outside Henge's footprint, so iOS does not stop it) stalls the whole phone two thirds of the way through.
         var restoring = mac
-        restoring.ramMB = min(max(mac.ramMB, 2048), 4096)
+        let physicalMB = ProcessInfo.processInfo.physicalMemory >> 20
+        let restoreCap = physicalMB <= 4096 ? 2048 : physicalMB <= 8192 ? 3072 : 4096
+        restoring.ramMB = min(max(mac.ramMB, 2048), restoreCap)
         let ram = GuestMemory.prepare(restoring)
         guard ram >= 2048 else { throw message("Installing needs a few more GB of free storage for the Mac's memory.") }
         setenv("HV_WRITE_CACHE", "0", 1) // the ~15 GB the restore writes goes straight to storage (host/disk.c); this process runs no other Mac
