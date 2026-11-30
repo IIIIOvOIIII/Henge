@@ -116,4 +116,12 @@ Bluetooth teardown now keeps retiring drivers reachable until outstanding writes
 - IPA SHA256 `c2b14497db2d41d9461b724d8e6eeeda42667afed309c3b67082238dd4e3a88f`
 - TIPA SHA256 `f66af076b0ff94d889e8ff03e9ce5c3d83d21129bf6a26655977e14a143c602a`
 
-Physical MX Anywhere 3S compatibility and AssistiveTouch pointer hiding remain unverified. The Swift mock compiles the actual driver and validates its state machine and event decoding; it does not emulate radio delivery or firmware behavior. A logical HID fixture containing report-ID bytes was not treated as evidence to change the CoreBluetooth GATT frame layout.
+At delivery, physical MX Anywhere 3S compatibility and AssistiveTouch pointer hiding awaited device confirmation. The Swift mock compiles the actual driver and validates its state machine and event decoding; it does not emulate radio delivery or firmware behavior. A logical HID fixture containing report-ID bytes was not treated as evidence to change the CoreBluetooth GATT frame layout.
+
+
+## 2026-11-30 19:50 SGT — iPhone mouse acceptance
+
+- Current work: Record the user's physical-device acceptance of the delivered iPhone mouse build.
+- Expected result: Logitech MX Anywhere 3S operates normally on the user's iPhone with Henge 0.3.0 (1130.2).
+- Result: Achieved by user confirmation. Following delivery of build 1130.2, the user reported “已确认鼠标操作完全正常” (mouse operation is completely normal). The accepted artifact was built from b8fb00399ee97ace9e042bd787d34d8976aa99a1 in Actions run 46400525884. This records the user's overall mouse-operation result. Individual test cases, iPhone model, iOS version and AssistiveTouch state were not separately reported.
+- Next step: Use build 1130.2 as the user-accepted iPhone mouse baseline for subsequent project work.
