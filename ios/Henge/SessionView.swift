@@ -586,6 +586,10 @@ struct SessionView: View {
             try? await Task.sleep(nanoseconds: 100_000_000)
         }
         guard !Task.isCancelled else { return }
+        guard mac.storageReachable else {
+            error = "This Mac's external drive is unavailable. Reconnect the drive and try again."
+            return
+        }
         UIApplication.shared.isIdleTimerDisabled = true
         HardwareMouse.shared.start()
         let ram = GuestMemory.prepare(mac)

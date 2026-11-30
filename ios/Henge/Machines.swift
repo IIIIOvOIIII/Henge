@@ -42,7 +42,7 @@ struct VirtualMac: Identifiable, Codable, Hashable {
     }
     var usesExternalStorage: Bool { storageBookmark != nil }
     var storageReachable: Bool {
-        !usesExternalStorage || FileManager.default.fileExists(atPath: directory.path)
+        !usesExternalStorage || (FileManager.default.fileExists(atPath: disk.path) && FileManager.default.fileExists(atPath: aux.path))
     }
     var rom: URL { directory.appendingPathComponent("AVPBooter.vmapple2.bin") }
     var disk: URL { directory.appendingPathComponent("disk.img") }
