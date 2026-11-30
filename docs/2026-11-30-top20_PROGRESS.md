@@ -102,3 +102,18 @@ Execution bounds remain five recovery attempts per failure class. Compile/tests 
 - Next step: Complete GitHub Actions for the integrated source and inspect the downloaded IPA/TIPA. The first Actions build found missing Device identity helpers during the Hardware.swift merge; those helpers were restored before the subsequent build. Physical MX Anywhere 3S radio delivery and pointer hiding still require the nominated iPhone.
 
 Bluetooth teardown now keeps retiring drivers reachable until outstanding writes are acknowledged or a one-second bound expires, then disconnects. Late discovery cannot create a new driver after stop. Failed connections have bounded retries. USB endpoint readiness is published atomically and USB/virtio handover shares the host pointer queue.
+
+## 2026-11-30 — build 1130.2 delivery
+
+- Current work: Deliver the PR191-based iPhone Bluetooth mouse candidate for Logitech MX Anywhere 3S testing.
+- Expected result: Exact-source Actions succeeds and downloaded artifacts pass identity, content and signature verification.
+- Result: Achieved. Run https://github.com/IIIIOvOIIII/Henge/actions/runs/46400525884 succeeded for b8fb00399ee97ace9e042bd787d34d8976aa99a1. Both app and helper report 0.3.0 build 1130.2. Bluetooth usage permission, required bundle components, ZIP integrity and `codesign --verify --deep --strict` passed for IPA and TIPA. Later commits add regression tests and delivery records only.
+- Next step: Pair the MX Anywhere 3S to the iPhone, start a Mac and allow Bluetooth access. Test initially with AssistiveTouch off, then repeat with AssistiveTouch on if vendor setup is unavailable. Check movement, primary/secondary/middle clicks, side buttons, drag, wheel sensitivity, reconnect, foreground return and handing the mouse back to iOS. Share Henge logs if any stage fails.
+
+- IPA https://github.com/IIIIOvOIIII/Henge/actions/runs/46400525884/artifacts/15369544139
+- TIPA https://github.com/IIIIOvOIIII/Henge/actions/runs/46400525884/artifacts/15369693935
+- Local files `build/distribution/1130.2/Henge.ipa` and `build/distribution/1130.2/Henge.tipa`.
+- IPA SHA256 `c2b14497db2d41d9461b724d8e6eeeda42667afed309c3b67082238dd4e3a88f`
+- TIPA SHA256 `f66af076b0ff94d889e8ff03e9ce5c3d83d21129bf6a26655977e14a143c602a`
+
+Physical MX Anywhere 3S compatibility and AssistiveTouch pointer hiding remain unverified. The Swift mock compiles the actual driver and validates its state machine and event decoding; it does not emulate radio delivery or firmware behavior. A logical HID fixture containing report-ID bytes was not treated as evidence to change the CoreBluetooth GATT frame layout.
