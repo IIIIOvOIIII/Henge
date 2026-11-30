@@ -123,6 +123,14 @@ $(B)/hvsparse: tools/hvsparse_main.c host/hvsparse.c host/hvsparse.h | $(B)
 # Block-level tests: test_X.c plus X_programs.S, run natively and through the JIT.
 $(B)/test_devices: tests/test_devices.c tests/devices_programs.S tests/harness.S tests/harness.h $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -Itests tests/test_devices.c tests/devices_programs.S tests/harness.S $(ENGINE) $(DEV) $(METAL_LIBS) -o $@
+
+$(B)/test_xhci_mouse: tests/test_xhci_mouse.c $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) tests/test_xhci_mouse.c $(ENGINE) $(DEV) $(METAL_LIBS) -o $@
+
+test-xhci-mouse: $(B)/test_xhci_mouse
+	ulimit -s 65520; $(B)/test_xhci_mouse
+.PHONY: test-xhci-mouse
+
 # The device-tree identity rewrite, on crafted blobs (no machine needed).
 $(B)/test_dt_fixup: tests/test_dt_fixup.c host/dt_fixup.c host/dt_fixup.h | $(B)
 	$(CC) $(CFLAGS) tests/test_dt_fixup.c host/dt_fixup.c -o $@
