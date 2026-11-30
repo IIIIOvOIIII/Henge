@@ -25,6 +25,7 @@ typedef struct {
     struct curl_slist *headers;
     char *errorbuffer;
     long response_code;
+    long timeout, connect_timeout;
 } Easy;
 
 CURLcode curl_global_init(long flags) {
@@ -53,6 +54,8 @@ CURLcode curl_easy_setopt(CURL *c, CURLoption opt, ...) {
     va_list ap;
     va_start(ap, opt);
     switch (opt) {
+    case CURLOPT_TIMEOUT: e->timeout = va_arg(ap, long); break;
+    case CURLOPT_CONNECTTIMEOUT: e->connect_timeout = va_arg(ap, long); break;
     case CURLOPT_URL: free(e->url); e->url = strdup(va_arg(ap, const char *)); break;
     case CURLOPT_USERAGENT: free(e->useragent); e->useragent = strdup(va_arg(ap, const char *)); break;
     case CURLOPT_POSTFIELDS: e->postfields = va_arg(ap, const void *); e->post = 1; break;
@@ -152,7 +155,9 @@ CURLcode curl_easy_perform(CURL *c) {
         NSURL *url = [NSURL URLWithString:@(e->url)];
         if (!url) return CURLE_URL_MALFORMAT;
         NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
-        req.timeoutInterval = 300;
+        req.timeoutInterval = e->connect_timeout > 0 ? e->connect_timeout : 300;
+        e->response_code = 0;
+        if (e->errorbuffer) e->errorbuffer[0] = 0;
         if (e->useragent) [req setValue:@(e->useragent) forHTTPHeaderField:@"User-Agent"];
         for (struct curl_slist *h = e->headers; h; h = h->next) {
             NSString *line = @(h->data);
@@ -172,7 +177,8 @@ CURLcode curl_easy_perform(CURL *c) {
         d.easy = e;
         d.done = dispatch_semaphore_create(0);
         NSURLSessionConfiguration *cfg = NSURLSessionConfiguration.ephemeralSessionConfiguration;
-        cfg.timeoutIntervalForResource = 24 * 3600;
+        cfg.timeoutIntervalForRequest = req.timeoutInterval;
+        cfg.timeoutIntervalForResource = e->timeout > 0 ? e->timeout : 24 * 3600;
         NSURLSession *s = [NSURLSession sessionWithConfiguration:cfg delegate:d delegateQueue:nil];
         [[s dataTaskWithRequest:req] resume];
         dispatch_semaphore_wait(d.done, DISPATCH_TIME_FOREVER);
@@ -180,6 +186,8 @@ CURLcode curl_easy_perform(CURL *c) {
         if (d.aborted) return CURLE_WRITE_ERROR;
         if (d.error) {
             if (e->errorbuffer) snprintf(e->errorbuffer, CURL_ERROR_SIZE, "%s", d.error.localizedDescription.UTF8String);
+            if ([d.error.domain isEqualToString:NSURLErrorDomain] && d.error.code == NSURLErrorTimedOut)
+                return CURLE_OPERATION_TIMEDOUT;
             return CURLE_COULDNT_CONNECT;
         }
     }
@@ -210,6 +218,7 @@ const char *curl_easy_strerror(CURLcode c) {
     case CURLE_OK: return "No error";
     case CURLE_COULDNT_CONNECT: return "Could not connect";
     case CURLE_WRITE_ERROR: return "Write error";
+    case CURLE_OPERATION_TIMEDOUT: return "Operation timed out";
     default: return "curl error";
     }
 }
