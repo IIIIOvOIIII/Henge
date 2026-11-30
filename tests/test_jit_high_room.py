@@ -155,4 +155,3 @@ with tempfile.TemporaryDirectory(prefix='henge-guest-memory-', dir='/private/tmp
                     '-module-cache-path', str(root / 'build/swift-module-cache'), str(path / 'main.swift'), '-o', str(path / 'test')], check=True)
     execute([str(path / 'test')])
 print('JIT high address reservations: 4 cases, 0 failures')
-
