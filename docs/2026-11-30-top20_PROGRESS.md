@@ -68,3 +68,19 @@ Hardware-dependent results remain pending. In particular, the performance report
 - Expected result: The remote branch and dispatched run point at the actual integrated source.
 - Result: Achieved for source publication. GitHub rejected added workflow checks because the OAuth credential lacks workflow scope. Removed only those two unpublished workflow-change commits and retained all source changes. Push succeeded at 3c9e61c. No scope escalation was needed. Native tests run locally, while the existing Actions workflow compiles and packages the full iOS app.
 - Next step: Dispatch and follow the run for the updated branch, verifying its head SHA before accepting its artifacts.
+
+## Final build and artifact verification
+
+- Current work: Deliver the installable 0.3.0 (1130.1) candidate.
+- Expected result: GitHub Actions succeeds for the exact source commit and the downloaded IPA/TIPA are structurally valid.
+- Result: Achieved. Run https://github.com/IIIIOvOIIII/Henge/actions/runs/46381508629 completed successfully for d0e8c72b187c89fb6d08ab26a9ebed9a05c60914. Both app and embedded JIT helper report build 1130.1. ZIP integrity, required executable/helper/framework/script members, and local `codesign --verify --deep --strict` passed for both packages.
+- Next step: Original-device acceptance following the five test groups above. #120 remains open for a measured performance correction; #118 original Electron scene remains pending confirmation.
+
+Artifacts downloaded under `build/distribution/1130.1/` (ignored by git).
+
+- IPA artifact https://github.com/IIIIOvOIIII/Henge/actions/runs/46381508629/artifacts/15358134986
+- TIPA artifact https://github.com/IIIIOvOIIII/Henge/actions/runs/46381508629/artifacts/15359595539
+- IPA SHA256 `e6c2ea951e60fc47c04a3f1b24f7e032618ef515d9d6800ae1284721267b6f65`
+- TIPA SHA256 `896073a86903e59845e3b75a7ed16aec2f8d87cb8d884509a825fa2673b28ee4`
+
+The final Actions workflow is the repository's existing build workflow. Native regression checks were run locally because the available OAuth authorization could not add workflow steps. Earlier runs against a2423c6 are superseded by the exact-source final run linked here.
