@@ -43,13 +43,13 @@ Additional focused correction #137 fixes texture last-row bounds, including miss
 - Current work: Validate the combined stability changes on the local Apple M4 Mac.
 - Expected result: Full native regression suite, VM install/stop/restart checks, real Metal teardown and device-tree ASan checks pass.
 - Result: Achieved. `make -j6 test`, `make test-vm-lifecycle`, `build/test_pvg_lifecycle`, `build/test_dt_fixup`, `build/test_devices`, `python3 tests/test_jit_high_room.py`, and the ASan-instrumented device-tree binary passed. Full Xcode is absent locally, so iOS compilation runs on Actions.
-- Next step: Integrate remaining repair commits and run the final branch through Actions, including native checks before packaging.
+- Next step: Integrate remaining repair commits and run the final branch through Actions, using the existing packaging workflow.
 
 ## Integrated source milestone
 
 - Current work: Build the full repair candidate 0.3.0 (1130.1) on GitHub Actions.
 - Expected result: Native regression and iOS compilation succeed and IPA/TIPA artifacts are uploaded.
-- Result: Partial. Earlier core build 46377704466 and integrated build 46379614732 succeeded. Final candidate adds UIKit file-picker routing, completed external-install recovery and the tested unaligned surface fix.
+- Result: Partial. Core build 46377704466 succeeded. Runs 46379614732 and 46380246515 repeated that same core SHA a2423c6 because subsequent pushes were rejected for lack of workflow scope. Their results do not validate the integrated source. Final candidate adds UIKit file-picker routing, completed external-install recovery and the tested unaligned surface fix.
 - Next step: Follow the final Actions run through artifact upload, inspect the packaged app identity and provide the exact download links.
 
 ## Device test order for build 1130.1
@@ -61,3 +61,10 @@ Additional focused correction #137 fixes texture last-row bounds, including miss
 5. Leave and return to the app under normal use. Keep Henge awake is opt-in. Compare 0.2 and 1130.1 on the same device/guest/settings before treating #120 performance acceptance as complete.
 
 Hardware-dependent results remain pending. In particular, the performance report #120 has no confirmed speed fix, and the new color-path regression proves a specific renderer correction without reproducing the original #118 Electron report.
+
+## Workflow authorization correction
+
+- Current work: Publish the integrated source using the existing manual Actions workflow.
+- Expected result: The remote branch and dispatched run point at the actual integrated source.
+- Result: Achieved for source publication. GitHub rejected added workflow checks because the OAuth credential lacks workflow scope. Removed only those two unpublished workflow-change commits and retained all source changes. Push succeeded at 3c9e61c. No scope escalation was needed. Native tests run locally, while the existing Actions workflow compiles and packages the full iOS app.
+- Next step: Dispatch and follow the run for the updated branch, verifying its head SHA before accepting its artifacts.
