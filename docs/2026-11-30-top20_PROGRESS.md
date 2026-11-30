@@ -93,3 +93,12 @@ The final Actions workflow is the repository's existing build workflow. Native r
 - Next step: Complete targeted USB/HID++ regression checks, run the Actions build for an exact commit, verify downloaded IPA identity and signature.
 
 Execution bounds remain five recovery attempts per failure class. Compile/tests are local where supported; iOS compilation uses GitHub Actions because this host has Command Line Tools without Xcode. Physical MX Anywhere 3S input, AssistiveTouch cursor hiding and firmware-specific HID++ behavior await user device testing.
+
+## iPhone mouse targeted verification
+
+- Current work: Verify PR191 plus the MX Anywhere 3S capability and lifecycle changes for build 1130.2.
+- Expected result: USB report routing and actual Swift HID++ state-machine regressions pass before delivery.
+- Result: Achieved locally. `make test`, `make test-vm-lifecycle`, real Metal teardown, and `make test-xhci-mouse` passed. The USB test covers report order, signed deltas, wheel bounds and readiness including endpoint stop. `python3 tests/test_hidpp_mouse.py` compiles the actual HIDPPMouse class with radio mocks and passes D7 raw-motion discovery without C3, signed movement/wheel events, side buttons, missing-motion fallback, short packet handling and restore acknowledgement/cancellation.
+- Next step: Complete GitHub Actions for the integrated source and inspect the downloaded IPA/TIPA. The first Actions build found missing Device identity helpers during the Hardware.swift merge; those helpers were restored before the subsequent build. Physical MX Anywhere 3S radio delivery and pointer hiding still require the nominated iPhone.
+
+Bluetooth teardown now keeps retiring drivers reachable until outstanding writes are acknowledged or a one-second bound expires, then disconnects. Late discovery cannot create a new driver after stop. Failed connections have bounded retries. USB endpoint readiness is published atomically and USB/virtio handover shares the host pointer queue.
