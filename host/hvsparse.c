@@ -1,5 +1,6 @@
 #include "hvsparse.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,14 @@ static int all_zero(const uint8_t *p, size_t n) {
     return 1;
 }
 
+static off_t seek_extent(int fd, off_t offset, int whence) {
+    off_t result;
+    do {
+        result = lseek(fd, offset, whence);
+    } while (result < 0 && errno == EINTR);
+    return result;
+}
+
 /* Check the opened files, since different paths can name the same disk image. */
 static int open_output(const char *path, const struct stat *input) {
     int fd = open(path, O_WRONLY | O_CREAT, 0644);
@@ -62,10 +71,20 @@ int hv_sparse_pack_progress(const char *src, const char *dst, void (*progress)(u
     /* Walk the data runs (SEEK_DATA/SEEK_HOLE), and skip zero chunks inside them too. */
     off_t pos = 0;
     while ((uint64_t)pos < size) {
-        off_t data = lseek(in, pos, SEEK_DATA);
-        if (data < 0) break; /* no more data */
-        off_t hole = lseek(in, data, SEEK_HOLE);
-        if (hole < 0) hole = (off_t)size;
+        off_t data = seek_extent(in, pos, SEEK_DATA), hole;
+        if (data < 0) {
+            if (errno == ENXIO) break; /* no more data */
+            if (errno != EINVAL && errno != ENOTSUP) goto done;
+            /* Filesystems without extent queries still support a full scan. */
+            data = pos;
+            hole = (off_t)size;
+        } else {
+            hole = seek_extent(in, data, SEEK_HOLE);
+            if (hole < 0) {
+                if (errno != EINVAL && errno != ENOTSUP) goto done;
+                hole = (off_t)size;
+            }
+        }
         for (off_t at = data; at < hole;) {
             size_t n = (size_t)(hole - at < CHUNK ? hole - at : CHUNK);
             if (pread(in, buf, n, at) != (ssize_t)n) goto done;
