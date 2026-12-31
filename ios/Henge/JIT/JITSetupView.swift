@@ -47,7 +47,7 @@ struct JITSetupFlow: View {
             jit.refreshPairingStatus()
             pairing.reset()
             // A failed enable from the Library lands on the step that can fix it.
-            if jit.error != nil, jit.hasPairing, jit.resolvedMethod == .builtIn {
+            if jit.error != nil, jit.hasPairing, jit.resolvedMethod == .builtIn, HengeBuiltInJIT.isAvailable {
                 path = [.enable]
             }
             HengeLog.log("ui", "JIT walkthrough opened")
@@ -77,17 +77,20 @@ struct JITSetupFlow: View {
                         done: LiveContainerHost.runsHelperProcesses) { path.append(.liveContainer) }
                 }
                 let builtIn = HengeBuiltInJIT.unavailableReason
-                way("Pair on this \(device)", symbol: "iphone.radiowaves.left.and.right",
-                    detail: builtIn ?? (!OnDevicePairing.isSupported ? "Needs iOS 27 or later."
-                        : jit.pairingSource == .onDevice ? "Paired on this \(device)."
-                        : "No computer needed. Pairs from Settings in a minute."),
-                    done: jit.pairingSource == .onDevice,
-                    enabled: builtIn == nil && OnDevicePairing.isSupported) { path.append(.pairOnDevice) }
-                way("Use a pairing file", symbol: "doc.badge.plus",
-                    detail: builtIn ?? (jit.pairingSource == .imported ? "Pairing file imported."
-                        : "Import a pairing file made on a computer."),
-                    done: jit.pairingSource == .imported,
-                    enabled: builtIn == nil) { path.append(.importFile) }
+                if let builtIn {
+                    outcome(builtIn, ok: false)
+                } else {
+                    way("Pair on this \(device)", symbol: "iphone.radiowaves.left.and.right",
+                        detail: !OnDevicePairing.isSupported ? "Needs iOS 27 or later."
+                            : jit.pairingSource == .onDevice ? "Paired on this \(device)."
+                            : "No computer needed. Pairs from Settings in a minute.",
+                        done: jit.pairingSource == .onDevice,
+                        enabled: OnDevicePairing.isSupported) { path.append(.pairOnDevice) }
+                    way("Use a pairing file", symbol: "doc.badge.plus",
+                        detail: jit.pairingSource == .imported ? "Pairing file imported."
+                            : "Import a pairing file made on a computer.",
+                        done: jit.pairingSource == .imported) { path.append(.importFile) }
+                }
                 way("Use StikDebug", symbol: "ant",
                     detail: JITBootstrap.isStikDebugInstalled ? "StikDebug is installed."
                         : "Enable JIT through the StikDebug app.",
@@ -291,7 +294,7 @@ struct JITSetupFlow: View {
 
     // MARK: Enable
 
-    private var attached: Bool { jit.attachGeneration > 0 || JITBootstrap.debuggerUsable }
+    private var jitReady: Bool { JITBootstrap.ready }
 
     private var enable: some View {
         page(symbol: "bolt.badge.checkmark", title: "Turn on JIT",
@@ -299,20 +302,13 @@ struct JITSetupFlow: View {
                      + "which can take a minute.") {
             VStack(alignment: .leading, spacing: 14) {
                 point(1, "Tap **Check setup**. Henge checks LocalDevVPN and prepares the Developer Disk Image.",
-                      done: jit.prepared || attached)
-                point(2, "Tap **Enable JIT**. Henge's helper attaches and a Mac can start.", done: attached)
+                      done: jit.prepared || jitReady)
+                point(2, "Tap **Enable JIT**. Henge's helper attaches and a Mac can start.", done: jitReady)
             }
             .padding(16).hengeCard()
 
-            if jit.busy {
-                HStack(spacing: 11) {
-                    ProgressView().tint(Theme.accent)
-                    Text(jit.status ?? "Working…").font(.system(size: 14)).foregroundStyle(Theme.text)
-                    Spacer(minLength: 0)
-                }
-                .padding(16).hengeCard(high: true)
-            } else if attached {
-                outcome("JIT is on. a Mac can start.", ok: true)
+            if jitReady {
+                outcome("JIT is on. You can now install or start macOS.", ok: true)
             } else if let error = jit.error {
                 VStack(alignment: .leading, spacing: 10) {
                     outcome(error, ok: false)
@@ -327,18 +323,20 @@ struct JITSetupFlow: View {
                             .font(.system(size: 14, weight: .semibold))
                     }
                 }
-            } else if let status = jit.status {
+            } else if !jit.busy, let status = jit.status {
                 outcome(status, ok: true)
             }
 
-            if !attached {
+            if !jitReady {
                 Button("Reset Developer Disk Image", role: .destructive) { jit.resetDDI() }
                     .font(.system(size: 13, weight: .medium))
                     .disabled(jit.busy)
                     .padding(.top, 4)
             }
         } actions: {
-            if attached {
+            if jit.busy {
+                ProgressView(jit.status ?? "Working…")
+            } else if jitReady {
                 Button("Done") { close() }.buttonStyle(PrimaryButtonStyle())
             } else if jit.prepared {
                 Button { jit.enableBuiltIn() } label: { Label("Enable JIT", systemImage: "bolt.fill") }

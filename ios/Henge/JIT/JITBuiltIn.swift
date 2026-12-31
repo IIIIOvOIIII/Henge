@@ -56,7 +56,7 @@ enum LiveContainerHost {
 /// until Henge detaches. Log category "jit-helper".
 @MainActor
 enum HengeBuiltInJIT {
-    static let helperFile = "HengeJITHelper.appex"
+    private static let helperIdentifier = JITInstallation.helperIdentifier(in: Bundle.main.builtInPlugInsURL)
 
     /// Requests that have started and not finished, kept alive until they do.
     private static var running: [HelperRequest] = []
@@ -72,17 +72,12 @@ enum HengeBuiltInJIT {
             return "Inside LiveContainer, built-in JIT needs Helper Process Support, a LiveContainer nightly setting: "
                  + "turn it on in Henge's settings in LiveContainer, or use StikDebug."
         }
-        return nil
+        return JITInstallation.problem(debugAllowed: LiveContainerHost.isHosting ? nil : JITBootstrap.debugAllowed,
+                                       helperIdentifier: helperIdentifier)
 #endif
     }
 
     static var isAvailable: Bool { unavailableReason == nil }
-
-    /// The helper's bundle identifier in this installation; nil when a sideloader left it out.
-    static var helperIdentifier: String? {
-        guard let url = Bundle.main.builtInPlugInsURL?.appendingPathComponent(helperFile) else { return nil }
-        return Bundle(url: url)?.bundleIdentifier
-    }
 
     static func send(_ request: HengeJITRequest,
                      started: @escaping () -> Void = {},
@@ -91,8 +86,8 @@ enum HengeBuiltInJIT {
             HengeLog.log("jit-helper", message)
             completion(.failure(HelperRequest.error(code, message)))
         }
-        guard unavailableReason == nil else {
-            fail(1, unavailableReason ?? "Built-in JIT is unavailable.")
+        if let reason = unavailableReason {
+            fail(1, reason)
             return
         }
         guard let identifier = helperIdentifier else {
@@ -112,7 +107,7 @@ enum HengeBuiltInJIT {
         do { found = try factory.extension(withIdentifier: identifier) }
         catch {
             fail(2, "Henge's JIT helper (\(identifier)) could not be found: \(error.localizedDescription) "
-                  + "Reinstall Henge.")
+                  + "Keep app extensions and sign the helper with the same team as Henge.")
             return
         }
         guard let data = try? JSONEncoder().encode(request) else {
@@ -136,6 +131,7 @@ private final class HelperRequest {
     private let shim: NSExtensionShim
     private let `extension`: AnyObject   // the NSExtension, kept alive for the request
     private let operation: String
+    private var launchTimeout: Timer?
     private var completion: ((Result<HengeJITRequest.Response, Error>) -> Void)?
 
     init(extension found: AnyObject, operation: String,
@@ -166,9 +162,16 @@ private final class HelperRequest {
         }
         let item = NSExtensionItem()
         item.userInfo = [HengeJITRequest.itemKey: data]
+        // iOS may never deliver a start callback for an unregistered extension.
+        launchTimeout = Timer.scheduledTimer(withTimeInterval: 20, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.end(.failure(Self.error(9, "iOS did not start the JIT helper within 20 seconds. Check that the extension was kept and signed with Henge.")))
+            }
+        }
         shim.beginExtensionRequest(withInputItems: [item]) { [weak self] uuid in
             DispatchQueue.main.async { MainActor.assumeIsolated {
-                guard let self else { return }
+                guard let self, self.completion != nil else { return }
+                self.launchTimeout?.invalidate()
                 guard let uuid else {
                     self.end(.failure(Self.error(7, "Henge's JIT helper did not start. Reinstall Henge, and "
                                                   + "keep its app extensions if your sideloader asks.")))
@@ -194,6 +197,7 @@ private final class HelperRequest {
     private func end(_ result: Result<HengeJITRequest.Response, Error>) {
         guard let completion else { return }   // the first result counts
         self.completion = nil
+        launchTimeout?.invalidate()
         if case .failure(let error) = result {
             HengeLog.log("jit-helper", "\(operation): \(error.localizedDescription)")
         }

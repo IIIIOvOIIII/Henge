@@ -14,6 +14,7 @@ private func prepareCompressedHeap() {}
 private func releaseUnusedCompressedHeap() {}
 
 private let CS_OPS_STATUS = Int32(0)
+private let CS_GET_TASK_ALLOW = UInt32(0x00000004)
 private let CS_DEBUGGED = UInt32(0x10000000)
 
 /// Gets Henge from "launched normally, no executable memory" to "JIT is live".
@@ -327,6 +328,9 @@ enum JITBootstrap {
     static var debuggedFlag: Bool {
         (csStatus() ?? 0) & CS_DEBUGGED != 0
     }
+
+    /// Check the running app, not the entitlements requested by the IPA. An unreadable status is inconclusive.
+    static let debugAllowed: Bool? = csStatus().map { ($0 & CS_GET_TASK_ALLOW) != 0 || Entitlements.has("get-task-allow") }
 
     private static func csStatus() -> UInt32? {
         var flags: UInt32 = 0

@@ -136,9 +136,11 @@ final class JITCoordinator: ObservableObject {
         case .stikDebug: return "StikDebug is installed, so Henge will open it."
         case .trollStore: return "TrollStore is installed, so Henge will ask it to enable JIT."
         case .jailbreak: return "This device is jailbroken, so JIT comes from the jailbreak's Allow JIT in Apps setting."
-        default: return hasPairing
-            ? "Henge will use its paired built-in helper."
-            : "StikDebug, TrollStore and a jailbreak were not found, so Henge will use its built-in helper."
+        default:
+            if let reason = HengeBuiltInJIT.unavailableReason { return reason }
+            return hasPairing
+                ? "Henge will use its paired built-in helper."
+                : "StikDebug, TrollStore and a jailbreak were not found, so Henge will use its built-in helper."
         }
     }
 
@@ -240,7 +242,12 @@ final class JITCoordinator: ObservableObject {
             error = "Turn on Allow JIT in Apps in Dopamine's settings, then open Henge again."
             showSetup = true
         case .builtIn:
-            guard HengeBuiltInJIT.isAvailable, hasPairing else {
+            if let reason = HengeBuiltInJIT.unavailableReason {
+                log(reason)
+                showSetup = true
+                return
+            }
+            guard hasPairing else {
                 log("built-in JIT is not set up; opening the walkthrough")
                 showSetup = true
                 return
@@ -330,7 +337,7 @@ final class JITCoordinator: ObservableObject {
         connectionProblem = nil
         advice = nil
         if attempt == 1 { status = "Checking LocalDevVPN and the Developer Disk Image…" }
-        RemotePairingPortDiscovery.resolve { port in
+        RemotePairingPortDiscovery.resolve { [weak self] port in
             HengeBuiltInJIT.send(.prepare(pairingData: pairing, rsdPort: port)) { [weak self] result in
                 guard let self else { return }
                 switch result {
@@ -356,9 +363,15 @@ final class JITCoordinator: ObservableObject {
     }
 
     func enableBuiltIn(attempt: Int = 1) {
-        guard let pairing = builtInPairing() else { return }
-        guard let script = JITBootstrap.scriptBase64 else {
-            error = "Henge's JIT script is missing from this installation. Reinstall Henge."
+        guard attempt > 1 || !busy else { return }
+        let script = JITBootstrap.scriptBase64
+        guard let pairing = builtInPairing(), let script else {
+            busy = false
+            status = nil
+            if script == nil {
+                error = "Henge's JIT script is missing from this installation. Reinstall Henge."
+            }
+            showSetup = true
             return
         }
 
@@ -375,6 +388,16 @@ final class JITCoordinator: ObservableObject {
             guard let self, !finished else { return }
             finished = true
             readiness?.invalidate()
+            // A debugger connection alone cannot start the installer. Claim the region
+            // while the helper is still attached, even if the setup sheet is open.
+            var failure = failure
+            if failure == nil && !JITBootstrap.ready {
+                status = "Preparing JIT memory…"
+                if JITBootstrap.debuggerUsable { JITBootstrap.prewarm() }
+                if !JITBootstrap.ready {
+                    failure = JITBootstrap.lastFailure ?? "The JIT helper finished before Henge could reserve executable memory. Try enabling JIT again."
+                }
+            }
             busy = false
             if let failure {
                 status = nil
@@ -389,15 +412,17 @@ final class JITCoordinator: ObservableObject {
             }
         }
 
-        RemotePairingPortDiscovery.resolve { port in
+        RemotePairingPortDiscovery.resolve { [weak self] port in
+            // Observe the actual attach even when iOS delays the extension start callback.
+            readiness = Self.waitForDebugger { attached in
+                finish(attached ? nil : "The helper did not attach within 90 seconds. "
+                                      + "Check that LocalDevVPN is connected, then try again.")
+            }
             HengeBuiltInJIT.send(
                 .enable(targetPID: getpid(), pairingData: pairing, scriptBase64: script, rsdPort: port),
                 started: { [weak self] in
+                    guard !finished else { return }
                     if attempt == 1 { self?.status = "Waiting for the helper to attach…" }
-                    readiness = Self.waitForDebugger { attached in
-                        finish(attached ? nil : "The helper did not attach within 90 seconds. "
-                                              + "Check that LocalDevVPN is connected, then try again.")
-                    }
                 },
                 completion: { [weak self] result in
                     // The helper replies once Henge detaches, or when attaching failed.
@@ -405,11 +430,13 @@ final class JITCoordinator: ObservableObject {
                     case .success(let response):
                         self?.txmPresent = response.txmPresent
                         HengeLog.log("jit", "helper: \(response.message)")
-                        if !response.success {
+                        guard !finished else { return }
+                        if response.success {
+                            finish(nil)
+                        } else {
                             guard let self else { return }
                             // Not finish(): a retry keeps the screen busy and the next attempt starts its own watch.
-                            if !finished,
-                               retryIfAdvised(helperMessage: response.message, attempt: attempt,
+                            if retryIfAdvised(helperMessage: response.message, attempt: attempt,
                                               retry: { [weak self] in self?.enableBuiltIn(attempt: $0) }) {
                                 finished = true
                                 readiness?.invalidate()
@@ -577,6 +604,9 @@ enum RemotePairingPortDiscovery {
     }
 
     private static func discover(timeout: TimeInterval) -> UInt16? {
+        // The discovery queue waits on the semaphore below. It cannot also deliver
+        // the browser and connection callbacks that signal that semaphore.
+        let callbacks = DispatchQueue(label: "com.henge.app.remotepairing-callbacks", qos: .utility)
         let parameters = NWParameters.tcp
         parameters.includePeerToPeer = true
         let browser = NWBrowser(for: .bonjour(type: serviceType, domain: nil), using: parameters)
@@ -636,7 +666,7 @@ enum RemotePairingPortDiscovery {
                     break
                 }
             }
-            connection.start(queue: queue)
+            connection.start(queue: callbacks)
         }
 
         browser.stateUpdateHandler = { state in
@@ -648,7 +678,7 @@ enum RemotePairingPortDiscovery {
             }
         }
 
-        browser.start(queue: queue)
+        browser.start(queue: callbacks)
         _ = semaphore.wait(timeout: .now() + timeout)
         browser.cancel()
 
