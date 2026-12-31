@@ -63,6 +63,26 @@ the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/pac
 - **Chips**: the virtual CPU offers Armv8.5 instructions (`core/sysreg.c`), which
   macOS uses and which run as they are, so Henge needs an A14 or M1 or newer.
 
+## Built-in JIT after re-signing
+
+Use development signing for Henge. Both the main app signature and its
+provisioning profile must allow `get-task-allow`. A distribution profile can
+let **Check setup** finish while preventing **Enable JIT** from attaching.
+Keep the JIT helper extension, sign it with the same team and match the App ID
+of each target to its bundle identifier. On macOS, check an exported signed IPA
+with `python3 ios/scripts/check_jit_signing.py path/to/signed.ipa` from the repo root.
+
+For a free Personal Team, prepare the iOS dependencies above and run
+`ios/scripts/personal_project.sh` with the same `HUSK` or `IOS_DEPS` setting.
+Open `ios/HengePersonal.xcodeproj` in Xcode and choose the same Personal Team
+under Signing & Capabilities for **Henge** and **HengeJITHelper**. Run the
+**Henge JIT** scheme on the phone. It leaves Xcode's debugger detached so the
+built-in helper can attach. This app has its own data container. Keep
+`ios/build/personal-id` to reuse its bundle identifier when regenerating the
+project. In the app, set up pairing, connect LocalDevVPN and select **Check
+setup** followed by **Enable JIT**. Verify that Install becomes available with
+a supported device and accessible storage.
+
 Code from Husk (GPL-2.0-or-later): `Henge/JIT/*`, `Henge/HengeLog.swift`,
 `Henge/Native/henge-ios-jit.*`, `henge-brk.S`, `HengeJITHelper/`. StikJIT is
 MPL-2.0 and idevice MIT (`Henge/Resources/legal/`); `tcg-apple-jit.h` is QEMU's
